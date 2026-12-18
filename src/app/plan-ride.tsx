@@ -9,6 +9,7 @@ import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { Colors, Spacing, MaxContentWidth } from '@/constants/theme';
 import { useColorScheme } from 'react-native';
+import { useTheme } from '@/hooks/use-theme';
 import { addScheduledBooking } from '@/constants/scheduled-store';
 import { NativeDateTimePicker } from '@/components/native-date-time-picker';
 
@@ -25,8 +26,8 @@ let recentSearchesList: string[] = [
 ];
 
 export default function PlanRideScreen() {
+  const colors = useTheme();
   const scheme = useColorScheme();
-  const colors = Colors[scheme === 'dark' ? 'dark' : 'light'];
   const params = useLocalSearchParams();
 
   const [pickup, setPickup] = useState(cachedPickupLocation || 'Kisii Town, Kenya');

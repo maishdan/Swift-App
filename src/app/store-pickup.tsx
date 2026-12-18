@@ -8,10 +8,11 @@ import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { Colors, Spacing, MaxContentWidth } from '@/constants/theme';
 import { useColorScheme } from 'react-native';
+import { useTheme } from '@/hooks/use-theme';
 
 export default function StorePickupScreen() {
+  const colors = useTheme();
   const scheme = useColorScheme();
-  const colors = Colors[scheme === 'dark' ? 'dark' : 'light'];
 
   const [storeAddress, setStoreAddress] = useState('Naivas Supermarket, Kisii CBD');
   const [deliveryAddress, setDeliveryAddress] = useState('Milimani Estate, Kisii');

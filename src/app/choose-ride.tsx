@@ -104,9 +104,11 @@ const generateTimeSlots = () => {
   return slots;
 };
 
+import { useTheme } from '@/hooks/use-theme';
+
 export default function ChooseRideScreen() {
+  const colors = useTheme();
   const scheme = useColorScheme();
-  const colors = Colors[scheme === 'dark' ? 'dark' : 'light'];
   const params = useLocalSearchParams();
 
   const pickup = (params.pickup as string) || 'Kisii Town, Kenya';
@@ -296,6 +298,7 @@ export default function ChooseRideScreen() {
           <MapView
             ref={mapRef}
             style={styles.map}
+            provider="google"
             initialRegion={{
               latitude: -0.6900,
               longitude: 34.7740,

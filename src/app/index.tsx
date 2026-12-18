@@ -77,17 +77,12 @@ const INITIAL_NOTIFICATIONS: NotificationItem[] = [
   },
 ];
 
+import { useTheme } from '@/hooks/use-theme';
+
 export default function HomeScreen() {
-  const [loading, setLoading] = useState(true);
-  const [progress, setProgress] = useState(0);
-
-  // Typewriter text state
-  const [typedWelcome, setTypedWelcome] = useState("");
-  const [typedTagline, setTypedTagline] = useState("");
-
   const [activeTab, setActiveTab] = useState<'swift' | 'courier' | 'eats' | 'shop'>('swift');
+  const colors = useTheme();
   const scheme = useColorScheme();
-  const colors = Colors[scheme === 'dark' ? 'dark' : 'light'];
 
   // --- Notifications State ---
   const [notifications, setNotifications] = useState<NotificationItem[]>(INITIAL_NOTIFICATIONS);
@@ -121,70 +116,12 @@ export default function HomeScreen() {
     suggestionsScrollRef.current?.scrollTo({ x: nextX, animated: true });
   };
 
-  const spinRotation = useSharedValue(0);
-
   // Reset active mode to 'swift' whenever Home tab is focused / clicked
   useFocusEffect(
     useCallback(() => {
       setActiveTab('swift');
     }, [])
   );
-
-  // 1. Loading Ring Rotation Animation
-  useEffect(() => {
-    spinRotation.value = withRepeat(
-      withTiming(360, { duration: 2000, easing: Easing.linear }),
-      -1,
-      false
-    );
-  }, []);
-
-  const spinAnimatedStyle = useAnimatedStyle(() => ({
-    transform: [{ rotate: `${spinRotation.value}deg` }],
-  }));
-
-  // 2. Progress counter (0 to 100%) and Typewriter effect
-  useEffect(() => {
-    if (!loading) return;
-
-    const interval = setInterval(() => {
-      setProgress((prev) => {
-        if (prev >= 100) {
-          clearInterval(interval);
-          setTimeout(() => setLoading(false), 400);
-          return 100;
-        }
-        return prev + 1;
-      });
-    }, 30);
-
-    return () => clearInterval(interval);
-  }, [loading]);
-
-  // Typewriter effect for Welcome & Tagline
-  useEffect(() => {
-    let welcomeIndex = 0;
-    let taglineIndex = 0;
-
-    const welcomeTimer = setInterval(() => {
-      if (welcomeIndex < FULL_WELCOME.length) {
-        setTypedWelcome(FULL_WELCOME.substring(0, welcomeIndex + 1));
-        welcomeIndex++;
-      } else {
-        clearInterval(welcomeTimer);
-        const taglineTimer = setInterval(() => {
-          if (taglineIndex < FULL_TAGLINE.length) {
-            setTypedTagline(FULL_TAGLINE.substring(0, taglineIndex + 1));
-            taglineIndex++;
-          } else {
-            clearInterval(taglineTimer);
-          }
-        }, 60);
-      }
-    }, 50);
-
-    return () => clearInterval(welcomeTimer);
-  }, []);
 
   // --- Notification Handlers ---
   const handleNotificationClick = (item: NotificationItem) => {
@@ -244,67 +181,6 @@ export default function HomeScreen() {
       `Your ${activeTab.toUpperCase()} service has been scheduled for:\n📅 Date: ${scheduledDate}\n⏰ Time: ${scheduledTime}\n\nWe have stored your booking details and will dispatch accordingly.`
     );
   };
-
-  // Render Glassmorphism Loading Page with background image & Swift KE branding
-  if (loading) {
-    return (
-      <View style={styles.loadingContainer}>
-        {/* Background Image seen behind glassmorphism */}
-        <Image
-          source={require('@/assets/images/load.png')}
-          style={styles.backgroundImage}
-          resizeMode="cover"
-        />
-
-        {/* Glassmorphism Frosted Glass Overlay */}
-        <View style={styles.glassmorphismOverlay}>
-          <SafeAreaView style={styles.loadingSafeArea} edges={['top', 'bottom']}>
-            <View style={styles.loadingMainContent}>
-
-              {/* Glassmorphism Card Wrapper */}
-              <View style={styles.glassCard}>
-
-                {/* Swift KE App Title & Typewriter Welcome */}
-                <View style={styles.welcomeContainer}>
-                  <ThemedText style={styles.brandTitleText}>
-                    Swift KE
-                  </ThemedText>
-                  <ThemedText style={styles.welcomeText}>
-                    {typedWelcome}
-                  </ThemedText>
-                  <ThemedText style={styles.taglineText}>
-                    {typedTagline}
-                  </ThemedText>
-                </View>
-
-                {/* Circular HUD Ring Spinner with 0-100% Counter */}
-                <View style={styles.spinnerContainer}>
-                  <Animated.View style={[styles.outerHudRing, spinAnimatedStyle]} />
-                  <View style={styles.middleRing} />
-
-                  <View style={styles.centerCounterBox}>
-                    <ThemedText style={styles.percentText}>
-                      {progress}%
-                    </ThemedText>
-                    <View style={styles.percentUnderline} />
-                  </View>
-                </View>
-
-              </View>
-
-            </View>
-
-            {/* Footer Note */}
-            <View style={styles.footerContainer}>
-              <ThemedText style={styles.footerText}>
-                Powered by My World Africa
-              </ThemedText>
-            </View>
-          </SafeAreaView>
-        </View>
-      </View>
-    );
-  }
 
   // Filtered notifications list
   const filteredNotifications = notifications.filter((n) =>

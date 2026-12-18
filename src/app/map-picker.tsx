@@ -39,9 +39,11 @@ interface Prediction {
   description: string;
 }
 
+import { useTheme } from '@/hooks/use-theme';
+
 export default function MapPickerScreen() {
+  const colors = useTheme();
   const scheme = useColorScheme();
-  const colors = Colors[scheme === 'dark' ? 'dark' : 'light'];
 
   // Live GPS tracking state
   const [currentLocation, setCurrentLocation] = useState<Coord>({ latitude: -0.6817, longitude: 34.7679, label: 'My current location' });
@@ -272,6 +274,7 @@ export default function MapPickerScreen() {
         <MapView
           ref={mapRef}
           style={styles.map}
+          provider="google"
           initialRegion={{
             latitude: currentLocation.latitude,
             longitude: currentLocation.longitude,

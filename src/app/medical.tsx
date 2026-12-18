@@ -8,19 +8,22 @@ import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { BottomTabInset, MaxContentWidth, Spacing, Colors } from '@/constants/theme';
 import { useColorScheme } from 'react-native';
+import { useTheme } from '@/hooks/use-theme';
 import { NativeDateTimePicker } from '@/components/native-date-time-picker';
 import { addScheduledBooking } from '@/constants/scheduled-store';
 
 export default function MedicalScreen() {
+  const colors = useTheme();
   const scheme = useColorScheme();
-  const colors = Colors[scheme === 'dark' ? 'dark' : 'light'];
 
   const [emergencyModalVisible, setEmergencyModalVisible] = useState(false);
-  const [patientName, setPatientName] = useState('Alex Johnson');
-  const [hospitalName, setHospitalName] = useState('Nairobi Hospital');
-  const [mobilityRequirement, setMobilityRequirement] = useState<'ambulatory' | 'wheelchair' | 'stretcher'>('ambulatory');
+  const [patientName, setPatientName] = useState('John Kamau');
+  const [mobility, setMobility] = useState<'ambulatory' | 'wheelchair' | 'stretcher'>('wheelchair');
   const [escortRequired, setEscortRequired] = useState(true);
-  const [patientCondition, setPatientCondition] = useState('');
+  const [escortDetails, setEscortDetails] = useState('Mary Kamau (Caregiver) - 0712345678');
+  const [pickupLocation, setPickupLocation] = useState('Nairobi Hospital');
+  const [dropoffLocation, setDropoffLocation] = useState('Home, Kilimani');
+  const [medicalNotes, setMedicalNotes] = useState('Oxygen tank space needed');
 
   const [appointmentDate, setAppointmentDate] = useState('');
   const [appointmentTime, setAppointmentTime] = useState('');
@@ -28,21 +31,21 @@ export default function MedicalScreen() {
   const handleDispatchAmbulance = () => {
     const mobilityLabels = {
       ambulatory: 'Ambulatory (Patient can walk independently)',
-      wheelchair: 'Wheelchair (Vehicle special)',
-      stretcher: 'Stretcher (Critical bed transport)',
+      wheelchair: 'Wheelchair (Vehicle special with ramp/lift)',
+      stretcher: 'Stretcher (Critical stretcher-equipped van)',
     };
 
     Alert.alert(
       '🚨 Medical Transport Confirmed!',
-      `Patient Name: ${patientName}\nDestination: ${hospitalName}\nMobility Requirement: ${mobilityLabels[mobilityRequirement]}\nEscort: ${escortRequired ? 'Family member or caregiver accompanying' : 'Solo'}.`,
+      `Patient Name: ${patientName}\nMobility: ${mobilityLabels[mobility]}\nEscort: ${escortRequired ? escortDetails : 'None'}\nPickup: ${pickupLocation}\nDrop-off: ${dropoffLocation}`,
       [{ text: 'OK', onPress: () => {
         if (appointmentDate && appointmentTime) {
           addScheduledBooking({
-            pickup: 'Home / Medical Pickup',
-            destination: hospitalName,
+            pickup: pickupLocation,
+            destination: dropoffLocation,
             date: appointmentDate,
             time: appointmentTime,
-            passengerType: `Medical (${patientName})`,
+            passengerType: `Medical (${patientName} - ${mobility})`,
             fare: 'Ksh 3,500.00',
           });
         }
@@ -97,7 +100,7 @@ export default function MedicalScreen() {
                 Ambulatory, Wheelchair vehicle special, & Stretcher emergency transfers.
               </ThemedText>
               <View style={styles.dispatchBtn}>
-                <ThemedText type="smallBold" style={{ color: '#dc2626' }}>Dispatch Medical Transport</ThemedText>
+                <ThemedText type="smallBold" style={{ color: '#dc2626' }}>Book Medical Transport</ThemedText>
               </View>
             </View>
             <MaterialCommunityIcons name="ambulance" size={64} color="#fee2e2" />
@@ -134,19 +137,6 @@ export default function MedicalScreen() {
               </View>
               <Ionicons name="chevron-forward" size={18} color={colors.textSecondary} />
             </Pressable>
-
-            <Pressable style={styles.serviceCard} onPress={() => setEmergencyModalVisible(true)}>
-              <View style={[styles.iconBox, { backgroundColor: '#faf5ff' }]}>
-                <Ionicons name="accessibility-outline" size={26} color="#7c3aed" />
-              </View>
-              <View style={{ flex: 1, gap: 2 }}>
-                <ThemedText type="defaultSemiBold">Assisted Mobility Transport</ThemedText>
-                <ThemedText type="small" themeColor="textSecondary" style={{ color: '#4b5563' }}>
-                  Wheelchair ramp & stretcher special assistance vehicles.
-                </ThemedText>
-              </View>
-              <Ionicons name="chevron-forward" size={18} color={colors.textSecondary} />
-            </Pressable>
           </View>
 
         </ScrollView>
@@ -166,13 +156,13 @@ export default function MedicalScreen() {
                 </Pressable>
               </View>
 
-              <ScrollView style={{ maxHeight: 440 }} showsVerticalScrollIndicator={false}>
+              <ScrollView style={{ maxHeight: 460 }} showsVerticalScrollIndicator={false}>
                 {/* 1. Patient Name */}
                 <View style={styles.formGroup}>
                   <ThemedText type="smallBold">Patient Name:</ThemedText>
                   <TextInput
                     style={styles.textInput}
-                    placeholder="Enter full patient name"
+                    placeholder="Enter patient full name"
                     value={patientName}
                     onChangeText={setPatientName}
                   />
@@ -184,17 +174,17 @@ export default function MedicalScreen() {
                   <View style={{ gap: 6, marginTop: 2 }}>
                     {[
                       { id: 'ambulatory', title: 'Ambulatory', desc: 'Patient can walk independently' },
-                      { id: 'wheelchair', title: 'Wheelchair', desc: 'Vehicle special (ramp/accessible)' },
-                      { id: 'stretcher', title: 'Stretcher', desc: 'Critical medical bed transport' },
+                      { id: 'wheelchair', title: 'Wheelchair', desc: 'Requires vehicle with wheelchair ramp/lift (vehicleSpecial)' },
+                      { id: 'stretcher', title: 'Stretcher', desc: 'Requires stretcher-equipped van (vehicleSpecial)' },
                     ].map((opt) => (
                       <Pressable
                         key={opt.id}
-                        style={[styles.mobOption, mobilityRequirement === opt.id && styles.mobOptionActive]}
-                        onPress={() => setMobilityRequirement(opt.id as any)}>
-                        <ThemedText type="smallBold" style={{ color: mobilityRequirement === opt.id ? '#fff' : '#111827' }}>
+                        style={[styles.mobOption, mobility === opt.id && styles.mobOptionActive]}
+                        onPress={() => setMobility(opt.id as any)}>
+                        <ThemedText type="smallBold" style={{ color: mobility === opt.id ? '#fff' : '#111827' }}>
                           {opt.title}
                         </ThemedText>
-                        <ThemedText type="small" style={{ color: mobilityRequirement === opt.id ? '#fee2e2' : '#6b7280', fontSize: 11 }}>
+                        <ThemedText type="small" style={{ color: mobility === opt.id ? '#fee2e2' : '#6b7280', fontSize: 11 }}>
                           {opt.desc}
                         </ThemedText>
                       </Pressable>
@@ -202,10 +192,10 @@ export default function MedicalScreen() {
                   </View>
                 </View>
 
-                {/* 3. Escort Required (Family member or caregiver) */}
+                {/* 3. Escort Required Toggle */}
                 <View style={styles.toggleRow}>
                   <View style={{ flex: 1 }}>
-                    <ThemedText type="smallBold">Escort Required</ThemedText>
+                    <ThemedText type="smallBold">Escort Required?</ThemedText>
                     <ThemedText type="small" themeColor="textSecondary" style={{ fontSize: 11 }}>
                       Family member or caregiver accompanying patient
                     </ThemedText>
@@ -213,20 +203,52 @@ export default function MedicalScreen() {
                   <Switch value={escortRequired} onValueChange={setEscortRequired} trackColor={{ false: '#d1d5db', true: '#dc2626' }} />
                 </View>
 
-                {/* 4. Select Hospital */}
+                {escortRequired && (
+                  <View style={styles.formGroup}>
+                    <ThemedText type="smallBold">Escort Details (Caregiver Name & Phone):</ThemedText>
+                    <TextInput
+                      style={styles.textInput}
+                      placeholder="e.g. Mary Kamau - 0712345678"
+                      value={escortDetails}
+                      onChangeText={setEscortDetails}
+                    />
+                  </View>
+                )}
+
+                {/* 4. Pickup & Dropoff Location */}
                 <View style={styles.formGroup}>
-                  <ThemedText type="smallBold">Destination Hospital:</ThemedText>
-                  {['Nairobi Hospital', 'Aga Khan University Hospital', 'MP Shah Hospital', 'Kenyatta National Hospital'].map((hosp) => (
-                    <Pressable
-                      key={hosp}
-                      style={[styles.hospOption, hospitalName === hosp && styles.hospOptionActive]}
-                      onPress={() => setHospitalName(hosp)}>
-                      <ThemedText type="smallBold" style={{ color: hospitalName === hosp ? '#fff' : '#111827' }}>{hosp}</ThemedText>
-                    </Pressable>
-                  ))}
+                  <ThemedText type="smallBold">Pickup Location:</ThemedText>
+                  <TextInput
+                    style={styles.textInput}
+                    placeholder="Hospital or home address"
+                    value={pickupLocation}
+                    onChangeText={setPickupLocation}
+                  />
                 </View>
 
-                {/* 5. Date & Time */}
+                <View style={styles.formGroup}>
+                  <ThemedText type="smallBold">Drop-off Location:</ThemedText>
+                  <TextInput
+                    style={styles.textInput}
+                    placeholder="Hospital or home address"
+                    value={dropoffLocation}
+                    onChangeText={setDropoffLocation}
+                  />
+                </View>
+
+                {/* 5. Optional Notes */}
+                <View style={styles.formGroup}>
+                  <ThemedText type="smallBold">Notes (Optional):</ThemedText>
+                  <TextInput
+                    style={[styles.textInput, { height: 60, textAlignVertical: 'top' }]}
+                    placeholder="e.g. oxygen tank space, folding wheelchair"
+                    value={medicalNotes}
+                    onChangeText={setMedicalNotes}
+                    multiline
+                  />
+                </View>
+
+                {/* 6. Date & Time */}
                 <NativeDateTimePicker
                   dateValue={appointmentDate}
                   onDateChange={setAppointmentDate}
@@ -397,19 +419,6 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   mobOptionActive: {
-    backgroundColor: '#dc2626',
-    borderColor: '#dc2626',
-  },
-  hospOption: {
-    backgroundColor: '#f3f4f6',
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-    marginTop: 4,
-    borderWidth: 1,
-    borderColor: '#e5e7eb',
-  },
-  hospOptionActive: {
     backgroundColor: '#dc2626',
     borderColor: '#dc2626',
   },

@@ -8,38 +8,74 @@ import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { BottomTabInset, MaxContentWidth, Spacing, Colors } from '@/constants/theme';
 import { useColorScheme } from 'react-native';
+import { useTheme } from '@/hooks/use-theme';
 import { NativeDateTimePicker } from '@/components/native-date-time-picker';
 import { addScheduledBooking } from '@/constants/scheduled-store';
 
+export const KENYA_AIRPORTS = [
+  {
+    code: "JKIA",
+    name: "Jomo Kenyatta International Airport",
+    city: "Nairobi",
+    terminals: ["Terminal 1A", "Terminal 1B", "Terminal 1C", "Terminal 1D", "Terminal 1E", "Terminal 2"]
+  },
+  {
+    code: "WIL",
+    name: "Wilson Airport",
+    city: "Nairobi",
+    terminals: ["Main Terminal", "Cargo Terminal"]
+  },
+  {
+    code: "MBA",
+    name: "Moi International Airport",
+    city: "Mombasa",
+    terminals: ["Terminal 1", "Terminal 2"]
+  },
+  {
+    code: "KIS",
+    name: "Kisumu International Airport",
+    city: "Kisumu",
+    terminals: ["Main Terminal"]
+  },
+  {
+    code: "EDL",
+    name: "Eldoret International Airport",
+    city: "Eldoret",
+    terminals: ["Main Terminal"]
+  }
+];
+
 export default function AirportScreen() {
+  const colors = useTheme();
   const scheme = useColorScheme();
-  const colors = Colors[scheme === 'dark' ? 'dark' : 'light'];
 
   const [bookingModalVisible, setBookingModalVisible] = useState(false);
-  const [pickupLocation, setPickupLocation] = useState('Main International Airport');
-  const [flightNumber, setFlightNumber] = useState('FL-204');
-  const [terminal, setTerminal] = useState('Terminal 1');
-  const [transferType, setTransferType] = useState<'pickup' | 'dropoff'>('pickup');
-  const [carryOnBags, setCarryOnBags] = useState(1);
-  const [checkedBags, setCheckedBags] = useState(2);
+  const [selectedAirportIndex, setSelectedAirportIndex] = useState(0);
+  const [terminal, setTerminal] = useState(KENYA_AIRPORTS[0].terminals[0]);
+  const [flightNumber, setFlightNumber] = useState('KQ100');
+  const [luggageType, setLuggageType] = useState<'Carry On' | 'Checked'>('Checked');
   const [meetAndGreet, setMeetAndGreet] = useState(true);
+  const [transferType, setTransferType] = useState<'pickup' | 'dropoff'>('pickup');
+  const [dropoffAddress, setDropoffAddress] = useState('Radisson Blu, Upper Hill');
 
   const [appointmentDate, setAppointmentDate] = useState('');
   const [appointmentTime, setAppointmentTime] = useState('');
 
+  const currentAirport = KENYA_AIRPORTS[selectedAirportIndex];
+
   const handleBookAirport = () => {
     Alert.alert(
       'Airport Transfer Confirmed! ✈️',
-      `Your airport ${transferType} from "${pickupLocation}" (Flight: ${flightNumber || 'N/A'}, ${terminal}) is booked.\n\nLuggage: ${carryOnBags} carry-on, ${checkedBags} checked.\nMeet & Greet: ${meetAndGreet ? 'Enabled (Driver with name sign)' : 'Disabled'}.`,
+      `Airport: ${currentAirport.name} (${currentAirport.code})\nTerminal: ${terminal}\nFlight: ${flightNumber || 'N/A'}\nLuggage: ${luggageType}\nMeet & Greet: ${meetAndGreet ? 'Enabled' : 'Disabled'}\nDropoff: ${dropoffAddress}`,
       [{ text: 'OK', onPress: () => {
         if (appointmentDate && appointmentTime) {
           addScheduledBooking({
-            pickup: pickupLocation,
-            destination: terminal,
+            pickup: `${currentAirport.code} - ${terminal}`,
+            destination: dropoffAddress,
             date: appointmentDate,
             time: appointmentTime,
-            passengerType: 'Airport Transfer',
-            fare: 'Ksh 2,500.00',
+            passengerType: `Airport (${luggageType} Luggage)`,
+            fare: luggageType === 'Checked' ? 'Ksh 2,800.00' : 'Ksh 2,200.00',
           });
         }
         setBookingModalVisible(false);
@@ -68,7 +104,7 @@ export default function AirportScreen() {
             </Pressable>
           </View>
 
-          {/* Airport Banner with Real Icons */}
+          {/* Airport Banner */}
           <Pressable style={styles.banner} onPress={() => setBookingModalVisible(true)}>
             <View style={{ flex: 1, gap: 6 }}>
               <View style={styles.bannerBadge}>
@@ -78,7 +114,7 @@ export default function AirportScreen() {
                 Airport Pickup & Dropoff
               </ThemedText>
               <ThemedText style={{ color: '#e0f2fe', fontSize: 13, lineHeight: 18 }}>
-                Fixed rates, flight tracking, Terminal 1/2 pick-up, and luggage assistance.
+                Fixed rates, live flight monitoring across all 5 major Kenyan airports.
               </ThemedText>
               <View style={styles.bannerBtn}>
                 <ThemedText type="smallBold" style={{ color: '#0284c7' }}>Book Airport Ride Now</ThemedText>
@@ -101,7 +137,7 @@ export default function AirportScreen() {
             <Ionicons name="chevron-forward" size={18} color={colors.textSecondary} />
           </Pressable>
 
-          {/* Features Grid with Real Icons */}
+          {/* Features Grid */}
           <View style={styles.sectionHeader}>
             <ThemedText type="defaultSemiBold" style={styles.sectionTitle}>Transfer Benefits</ThemedText>
           </View>
@@ -130,18 +166,6 @@ export default function AirportScreen() {
                 </ThemedText>
               </View>
             </View>
-
-            <View style={styles.serviceCard}>
-              <View style={[styles.iconBox, { backgroundColor: '#fef2f2' }]}>
-                <Ionicons name="shield-checkmark-outline" size={26} color="#dc2626" />
-              </View>
-              <View style={{ flex: 1, gap: 2 }}>
-                <ThemedText type="defaultSemiBold">Fixed Transparent Pricing</ThemedText>
-                <ThemedText type="small" themeColor="textSecondary" style={{ color: '#4b5563' }}>
-                  No surge pricing. Know your exact fare before confirming your transfer.
-                </ThemedText>
-              </View>
-            </View>
           </View>
 
         </ScrollView>
@@ -161,34 +185,32 @@ export default function AirportScreen() {
                 </Pressable>
               </View>
 
-              <ScrollView style={{ maxHeight: 440 }} showsVerticalScrollIndicator={false}>
-                {/* 1. Pick up Location (Airport name) */}
+              <ScrollView style={{ maxHeight: 460 }} showsVerticalScrollIndicator={false}>
+                {/* 1. Pickup Airport Selection (5 Kenyan Airports) */}
                 <View style={styles.formGroup}>
-                  <ThemedText type="smallBold">Pick Up Location (Airport Name):</ThemedText>
-                  <TextInput
-                    style={styles.textInput}
-                    placeholder="e.g. Main International Airport / Gate A"
-                    value={pickupLocation}
-                    onChangeText={setPickupLocation}
-                  />
+                  <ThemedText type="smallBold">Pickup Airport:</ThemedText>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, marginTop: 4 }}>
+                    {KENYA_AIRPORTS.map((apt, idx) => (
+                      <Pressable
+                        key={apt.code}
+                        style={[styles.airportPill, selectedAirportIndex === idx && styles.airportPillActive]}
+                        onPress={() => {
+                          setSelectedAirportIndex(idx);
+                          setTerminal(apt.terminals[0]);
+                        }}>
+                        <ThemedText type="smallBold" style={{ color: selectedAirportIndex === idx ? '#fff' : '#111827', fontSize: 12 }}>
+                          {apt.code} ({apt.city})
+                        </ThemedText>
+                      </Pressable>
+                    ))}
+                  </ScrollView>
                 </View>
 
-                {/* 2. Flight Number (optional) */}
+                {/* 2. Terminal Selection */}
                 <View style={styles.formGroup}>
-                  <ThemedText type="smallBold">Flight Number (optional):</ThemedText>
-                  <TextInput
-                    style={styles.textInput}
-                    placeholder="e.g. KQ-102, QR-1341"
-                    value={flightNumber}
-                    onChangeText={setFlightNumber}
-                  />
-                </View>
-
-                {/* 3. Terminal Selection (Terminal 1, etc.) */}
-                <View style={styles.formGroup}>
-                  <ThemedText type="smallBold">Terminal Selection:</ThemedText>
-                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 2 }}>
-                    {['Terminal 1', 'Terminal 1A', 'Terminal 1B/1C', 'Terminal 2', 'VIP Hangar'].map((term) => (
+                  <ThemedText type="smallBold">Terminal ({currentAirport.name}):</ThemedText>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                    {currentAirport.terminals.map((term) => (
                       <Pressable
                         key={term}
                         style={[styles.termOption, terminal === term && styles.termOptionActive]}
@@ -199,46 +221,55 @@ export default function AirportScreen() {
                   </View>
                 </View>
 
-                {/* 4. Luggage (Carry-on / Checked) */}
+                {/* 3. Flight Number */}
                 <View style={styles.formGroup}>
-                  <ThemedText type="smallBold">Luggage (Carry-on / Checked):</ThemedText>
-                  <View style={styles.luggageRow}>
-                    <View style={styles.luggageCounter}>
-                      <ThemedText type="small">Carry-on:</ThemedText>
-                      <Pressable style={styles.counterBtn} onPress={() => setCarryOnBags(Math.max(0, carryOnBags - 1))}>
-                        <ThemedText style={{ fontWeight: 'bold' }}>-</ThemedText>
-                      </Pressable>
-                      <ThemedText type="smallBold">{carryOnBags}</ThemedText>
-                      <Pressable style={styles.counterBtn} onPress={() => setCarryOnBags(carryOnBags + 1)}>
-                        <ThemedText style={{ fontWeight: 'bold' }}>+</ThemedText>
-                      </Pressable>
-                    </View>
+                  <ThemedText type="smallBold">Flight Number (optional):</ThemedText>
+                  <TextInput
+                    style={styles.textInput}
+                    placeholder="e.g. KQ100, JM8600"
+                    value={flightNumber}
+                    onChangeText={setFlightNumber}
+                  />
+                </View>
 
-                    <View style={styles.luggageCounter}>
-                      <ThemedText type="small">Checked:</ThemedText>
-                      <Pressable style={styles.counterBtn} onPress={() => setCheckedBags(Math.max(0, checkedBags - 1))}>
-                        <ThemedText style={{ fontWeight: 'bold' }}>-</ThemedText>
+                {/* 4. Luggage Chips */}
+                <View style={styles.formGroup}>
+                  <ThemedText type="smallBold">Luggage Type:</ThemedText>
+                  <View style={{ flexDirection: 'row', gap: 10, marginTop: 4 }}>
+                    {['Carry On', 'Checked'].map((lug) => (
+                      <Pressable
+                        key={lug}
+                        style={[styles.typePill, luggageType === lug && styles.typePillActive]}
+                        onPress={() => setLuggageType(lug as any)}>
+                        <ThemedText type="smallBold" style={{ color: luggageType === lug ? '#fff' : '#111827' }}>{lug}</ThemedText>
                       </Pressable>
-                      <ThemedText type="smallBold">{checkedBags}</ThemedText>
-                      <Pressable style={styles.counterBtn} onPress={() => setCheckedBags(checkedBags + 1)}>
-                        <ThemedText style={{ fontWeight: 'bold' }}>+</ThemedText>
-                      </Pressable>
-                    </View>
+                    ))}
                   </View>
                 </View>
 
-                {/* 5. Meet and Greet Toggle */}
+                {/* 5. Meet & Greet Toggle */}
                 <View style={styles.toggleRow}>
                   <View style={{ flex: 1 }}>
-                    <ThemedText type="smallBold">Meet and Greet Service</ThemedText>
+                    <ThemedText type="smallBold">Meet & Greet Service</ThemedText>
                     <ThemedText type="small" themeColor="textSecondary" style={{ fontSize: 11 }}>
-                      Driver waits at arrivals gate with passenger name sign
+                      Driver waits inside arrivals with name sign
                     </ThemedText>
                   </View>
                   <Switch value={meetAndGreet} onValueChange={setMeetAndGreet} trackColor={{ false: '#d1d5db', true: '#0284c7' }} />
                 </View>
 
-                {/* 6. Date & Time */}
+                {/* 6. Drop-off Address */}
+                <View style={styles.formGroup}>
+                  <ThemedText type="smallBold">Drop-off Address:</ThemedText>
+                  <TextInput
+                    style={styles.textInput}
+                    placeholder="Hotel, home, or office address"
+                    value={dropoffAddress}
+                    onChangeText={setDropoffAddress}
+                  />
+                </View>
+
+                {/* 7. Date & Time */}
                 <NativeDateTimePicker
                   dateValue={appointmentDate}
                   onDateChange={setAppointmentDate}
@@ -410,6 +441,18 @@ const styles = StyleSheet.create({
     gap: 6,
     marginBottom: 12,
   },
+  airportPill: {
+    backgroundColor: '#f3f4f6',
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+  },
+  airportPillActive: {
+    backgroundColor: '#0284c7',
+    borderColor: '#0284c7',
+  },
   termOption: {
     backgroundColor: '#f3f4f6',
     paddingVertical: 8,
@@ -422,29 +465,18 @@ const styles = StyleSheet.create({
     backgroundColor: '#0284c7',
     borderColor: '#0284c7',
   },
-  luggageRow: {
-    flexDirection: 'row',
-    gap: 12,
-    marginTop: 4,
-  },
-  luggageCounter: {
+  typePill: {
     flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#f8fafc',
-    padding: 8,
+    backgroundColor: '#f3f4f6',
+    paddingVertical: 10,
     borderRadius: 12,
-    gap: 8,
+    alignItems: 'center',
     borderWidth: 1,
     borderColor: '#e2e8f0',
   },
-  counterBtn: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    backgroundColor: '#e5e7eb',
-    justifyContent: 'center',
-    alignItems: 'center',
+  typePillActive: {
+    backgroundColor: '#0284c7',
+    borderColor: '#0284c7',
   },
   toggleRow: {
     flexDirection: 'row',

@@ -1,43 +1,45 @@
-import { DarkTheme, DefaultTheme, ThemeProvider } from 'expo-router';
+import React from 'react';
 import { Tabs } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
-import { useColorScheme } from 'react-native';
-import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
 
 import { AnimatedSplashOverlay } from '@/components/animated-icon';
-import { Colors } from '@/constants/theme';
+import { ThemeProvider as AppThemeProvider, useAppTheme } from '@/theme/ThemeContext';
 
 SplashScreen.preventAutoHideAsync();
 
 export default function RootLayout() {
   return (
-    <SafeAreaProvider>
-      <RootNavigator />
-    </SafeAreaProvider>
+    <AppThemeProvider>
+      <SafeAreaProvider>
+        <AnimatedSplashOverlay />
+        <RootNavigator />
+      </SafeAreaProvider>
+    </AppThemeProvider>
   );
 }
 
 function RootNavigator() {
-  const colorScheme = useColorScheme();
-  const colors = Colors[colorScheme === 'dark' ? 'dark' : 'light'];
+  const { colors, isDark } = useAppTheme();
   const insets = useSafeAreaInsets();
 
   return (
-    <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
-      <AnimatedSplashOverlay />
+    <>
+      <StatusBar style={isDark ? 'light' : 'dark'} />
       <Tabs
         screenOptions={{
           headerShown: false,
           tabBarStyle: {
-            backgroundColor: colors.background,
-            borderTopColor: colors.backgroundElement,
+            backgroundColor: colors.tabBar,
+            borderTopColor: colors.border,
             height: 54 + (insets.bottom > 0 ? insets.bottom : 10),
             paddingBottom: insets.bottom > 0 ? insets.bottom : 6,
             paddingTop: 6,
           },
-          tabBarActiveTintColor: '#2563eb',
-          tabBarInactiveTintColor: colors.textSecondary,
+          tabBarActiveTintColor: colors.primary,
+          tabBarInactiveTintColor: colors.tabBarInactive,
           tabBarLabelStyle: {
             fontSize: 10,
             fontWeight: '600',
@@ -126,7 +128,7 @@ function RootNavigator() {
           }}
         />
         <Tabs.Screen
-          name="ride"
+          name="store-pickup"
           options={{
             href: null,
             headerShown: false,
@@ -139,14 +141,7 @@ function RootNavigator() {
             headerShown: false,
           }}
         />
-        <Tabs.Screen
-          name="store-pickup"
-          options={{
-            href: null,
-            headerShown: false,
-          }}
-        />
       </Tabs>
-    </ThemeProvider>
+    </>
   );
 }

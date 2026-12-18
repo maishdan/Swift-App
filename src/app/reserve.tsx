@@ -8,11 +8,12 @@ import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { Colors, Spacing, MaxContentWidth, BottomTabInset } from '@/constants/theme';
 import { useColorScheme } from 'react-native';
+import { useTheme } from '@/hooks/use-theme';
 import { sharedScheduledBookings, removeScheduledBooking, ScheduledBooking } from '@/constants/scheduled-store';
 
 export default function ReserveScreen() {
+  const colors = useTheme();
   const scheme = useColorScheme();
-  const colors = Colors[scheme === 'dark' ? 'dark' : 'light'];
 
   const [bookings, setBookings] = useState<ScheduledBooking[]>(sharedScheduledBookings);
 
