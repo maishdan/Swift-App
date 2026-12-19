@@ -1,5 +1,5 @@
 import React, { useState, useCallback } from 'react';
-import { StyleSheet, View, Pressable, ScrollView, Alert } from 'react-native';
+import { StyleSheet, View, Pressable, ScrollView, Alert, ActivityIndicator } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { router, useFocusEffect } from 'expo-router';
@@ -9,17 +9,33 @@ import { ThemedView } from '@/components/themed-view';
 import { Colors, Spacing, MaxContentWidth, BottomTabInset } from '@/constants/theme';
 import { useColorScheme } from 'react-native';
 import { useTheme } from '@/hooks/use-theme';
-import { sharedScheduledBookings, removeScheduledBooking, ScheduledBooking } from '@/constants/scheduled-store';
+import {
+  loadScheduledBookings,
+  removeScheduledBooking,
+  ScheduledBooking,
+} from '@/constants/scheduled-store';
 
 export default function ReserveScreen() {
   const colors = useTheme();
   const scheme = useColorScheme();
 
-  const [bookings, setBookings] = useState<ScheduledBooking[]>(sharedScheduledBookings);
+  const [bookings, setBookings] = useState<ScheduledBooking[]>([]);
+  const [loading, setLoading] = useState(true);
 
   useFocusEffect(
     useCallback(() => {
-      setBookings([...sharedScheduledBookings]);
+      let active = true;
+      setLoading(true);
+      loadScheduledBookings()
+        .then((items) => {
+          if (active) setBookings(items);
+        })
+        .finally(() => {
+          if (active) setLoading(false);
+        });
+      return () => {
+        active = false;
+      };
     }, [])
   );
 
@@ -32,9 +48,9 @@ export default function ReserveScreen() {
         {
           text: 'Yes, Cancel',
           style: 'destructive',
-          onPress: () => {
-            removeScheduledBooking(id);
-            setBookings([...sharedScheduledBookings]);
+          onPress: async () => {
+            const updated = await removeScheduledBooking(id);
+            setBookings(updated);
             Alert.alert('Cancelled', 'Scheduled ride has been removed.');
           },
         },
@@ -58,7 +74,14 @@ export default function ReserveScreen() {
         </View>
 
         <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-          {bookings.length === 0 ? (
+          {loading ? (
+            <View style={styles.content}>
+              <ActivityIndicator size="large" color="#2563eb" />
+              <ThemedText type="small" themeColor="textSecondary" style={{ marginTop: 12 }}>
+                Loading scheduled rides...
+              </ThemedText>
+            </View>
+          ) : bookings.length === 0 ? (
             <View style={styles.content}>
               <MaterialCommunityIcons name="calendar-clock" size={64} color="#dc2626" />
               <ThemedText type="title" style={{ textAlign: 'center', marginTop: 16 }}>

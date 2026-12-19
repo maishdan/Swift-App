@@ -14,7 +14,7 @@ import { Spacing } from '@/constants/theme';
 
 const { width, height } = Dimensions.get('window');
 
-const FULL_WELCOME = "Welcome to Swift KE";
+const FULL_WELCOME = "Welcome to Swift Customer App";
 const FULL_TAGLINE = "Tap. Ride & Arrive.";
 
 export function AnimatedSplashOverlay() {
@@ -79,7 +79,7 @@ export function AnimatedSplashOverlay() {
           }
         }, 100);
       }
-    }, 120);
+    }, 100);
 
     return () => clearInterval(welcomeTimer);
   }, []);
@@ -103,16 +103,19 @@ export function AnimatedSplashOverlay() {
             {/* Glassmorphism Card Wrapper */}
             <View style={styles.glassCard}>
 
-              {/* Swift KE App Title & Typewriter Welcome */}
+              {/* Swift Customer App Title & Typewriter Welcome */}
               <View style={styles.welcomeContainer}>
                 <ThemedText style={styles.brandTitleText}>
-                  Swift KE
+                  Swift Customer App
                 </ThemedText>
                 <ThemedText style={styles.welcomeText}>
                   {typedWelcome}
                 </ThemedText>
                 <ThemedText style={styles.taglineText}>
                   {typedTagline}
+                </ThemedText>
+                <ThemedText style={styles.italicSubText}>
+                  Get your ride with a one tap
                 </ThemedText>
               </View>
 
@@ -183,11 +186,11 @@ const styles = StyleSheet.create({
     borderRadius: 28,
     borderWidth: 1.5,
     borderColor: 'rgba(255, 255, 255, 0.18)',
-    paddingVertical: 36,
+    paddingVertical: 32,
     paddingHorizontal: 24,
     alignItems: 'center',
-    gap: 28,
-    maxWidth: 340,
+    gap: 22,
+    maxWidth: 360,
     width: '100%',
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 10 },
@@ -200,56 +203,63 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   brandTitleText: {
-    fontSize: 32,
+    fontSize: 26,
     fontWeight: '900',
     color: '#ffffff',
     textAlign: 'center',
-    letterSpacing: 1.5,
-    marginBottom: 4,
+    letterSpacing: 1.2,
+    marginBottom: 2,
   },
   welcomeText: {
-    fontSize: 20,
+    fontSize: 16,
     fontWeight: 'bold',
     color: '#ffffff',
     textAlign: 'center',
     letterSpacing: 0.5,
   },
   taglineText: {
-    fontSize: 15,
+    fontSize: 14,
     fontWeight: '600',
     color: '#38bdf8',
     textAlign: 'center',
     letterSpacing: 1,
   },
+  italicSubText: {
+    fontSize: 13,
+    fontStyle: 'italic',
+    color: '#cbd5e1',
+    textAlign: 'center',
+    marginTop: 4,
+  },
   spinnerContainer: {
-    width: 160,
-    height: 160,
+    width: 140,
+    height: 140,
     justifyContent: 'center',
     alignItems: 'center',
     position: 'relative',
   },
   outerHudRing: {
     position: 'absolute',
-    width: 160,
-    height: 160,
-    borderRadius: 80,
+    width: 140,
+    height: 140,
+    borderRadius: 70,
     borderWidth: 3,
     borderColor: '#0284c7',
     borderStyle: 'dashed',
   },
   middleRing: {
     position: 'absolute',
-    width: 124,
-    height: 124,
-    borderRadius: 62,
+    width: 108,
+    height: 108,
+    borderRadius: 54,
     borderWidth: 2,
     borderColor: '#38bdf8',
     borderTopColor: 'transparent',
     borderRightColor: 'transparent',
   },
   centerCounterBox: {
-    width: 80,
-    height: 80,
+    width: 72,
+    height: 72,
     borderWidth: 1.5,
     borderColor: '#0284c7',
     justifyContent: 'center',
@@ -258,12 +268,12 @@ const styles = StyleSheet.create({
     borderRadius: 14,
   },
   percentText: {
-    fontSize: 26,
+    fontSize: 22,
     fontWeight: 'bold',
     color: '#ffffff',
   },
   percentUnderline: {
-    width: 26,
+    width: 22,
     height: 3,
     backgroundColor: '#38bdf8',
     marginTop: 4,

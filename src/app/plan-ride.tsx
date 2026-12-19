@@ -1,9 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { StyleSheet, View, TextInput, Pressable, ScrollView, ActivityIndicator, Alert, Modal, Platform } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { router, useLocalSearchParams } from 'expo-router';
 import * as Location from 'expo-location';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
@@ -12,30 +13,66 @@ import { useColorScheme } from 'react-native';
 import { useTheme } from '@/hooks/use-theme';
 import { addScheduledBooking } from '@/constants/scheduled-store';
 import { NativeDateTimePicker } from '@/components/native-date-time-picker';
+import {
+  Coord,
+  PlacePrediction,
+  searchPlaces,
+  fetchPlaceDetails,
+  reverseGeocodeLabel,
+  computeRoadRoute,
+  calculateFareAmount,
+  formatKsh,
+} from '@/utils/maps';
 
-interface Prediction {
-  place_id: string;
+interface RecentSearch {
   description: string;
+  latitude: number;
+  longitude: number;
 }
 
-let cachedPickupLocation = '';
-let recentSearchesList: string[] = [
-  'Kisii University Main Campus, Kisii',
-  'Kisii Town CBD, Kisii',
-  'Milimani Estate, Kisii',
-];
+const RECENT_SEARCHES_KEY = 'swift_recent_destination_searches_v1';
+
+async function readRecentSearches(): Promise<RecentSearch[]> {
+  try {
+    const raw =
+      Platform.OS === 'web' && typeof window !== 'undefined' && window.localStorage
+        ? window.localStorage.getItem(RECENT_SEARCHES_KEY)
+        : await AsyncStorage.getItem(RECENT_SEARCHES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writeRecentSearches(items: RecentSearch[]): Promise<void> {
+  try {
+    const serialized = JSON.stringify(items);
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(RECENT_SEARCHES_KEY, serialized);
+    } else {
+      await AsyncStorage.setItem(RECENT_SEARCHES_KEY, serialized);
+    }
+  } catch {
+    // Ignore persistence errors
+  }
+}
 
 export default function PlanRideScreen() {
   const colors = useTheme();
   const scheme = useColorScheme();
   const params = useLocalSearchParams();
 
-  const [pickup, setPickup] = useState(cachedPickupLocation || 'Kisii Town, Kenya');
+  const [pickup, setPickup] = useState('');
+  const [pickupCoord, setPickupCoord] = useState<Coord | null>(null);
   const [destination, setDestination] = useState('');
-  const [predictions, setPredictions] = useState<Prediction[]>([]);
-  const [recentSearches, setRecentSearches] = useState<string[]>(recentSearchesList);
+  const [predictions, setPredictions] = useState<PlacePrediction[]>([]);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [recentSearches, setRecentSearches] = useState<RecentSearch[]>([]);
   const [loadingLocation, setLoadingLocation] = useState(true);
   const [loadingPredictions, setLoadingPredictions] = useState(false);
+  const [selectingDestination, setSelectingDestination] = useState(false);
 
   // Real functional state for top pills & modals
   const [scheduleTime, setScheduleTime] = useState('Pickup now');
@@ -48,49 +85,54 @@ export default function PlanRideScreen() {
   const [appointmentDate, setAppointmentDate] = useState('');
   const [appointmentTime, setAppointmentTime] = useState('');
 
-  const apiKey = process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY || process.env.EXPO_PUBLIC_GOOGLE_MAPS_APIKEY;
+  // Load persisted real recent searches (starts empty)
+  useEffect(() => {
+    readRecentSearches().then(setRecentSearches);
+  }, []);
 
   useEffect(() => {
     if (params.pinnedLocation) {
       setPickup(params.pinnedLocation as string);
-      cachedPickupLocation = params.pinnedLocation as string;
     }
   }, [params.pinnedLocation]);
 
+  // Global live pickup location detection (no city default)
   useEffect(() => {
-    if (params.pinnedLocation) return;
+    if (params.pinnedLocation) {
+      setLoadingLocation(false);
+      return;
+    }
     let isMounted = true;
 
     (async () => {
       try {
-        let { status } = await Location.requestForegroundPermissionsAsync();
+        const { status } = await Location.requestForegroundPermissionsAsync();
         if (status !== 'granted') {
           if (isMounted) setLoadingLocation(false);
           return;
         }
 
-        let location = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
+        const last = await Location.getLastKnownPositionAsync();
+        if (last && isMounted) {
+          setPickupCoord({ latitude: last.coords.latitude, longitude: last.coords.longitude });
+        }
+
+        const location = await Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.High,
         });
 
-        const { latitude, longitude } = location.coords;
+        const coord: Coord = {
+          latitude: location.coords.latitude,
+          longitude: location.coords.longitude,
+        };
+        if (isMounted) setPickupCoord(coord);
 
-        let reverseGeocode = await Location.reverseGeocodeAsync({ latitude, longitude });
-        if (reverseGeocode && reverseGeocode.length > 0) {
-          const addr = reverseGeocode[0];
-          const streetName = [addr.name, addr.street].filter(Boolean).join(' ');
-          const cityName = [addr.subregion || addr.city, addr.region].filter(Boolean).join(', ');
-          const exactLocationName = [streetName || 'Current Location', cityName].filter(Boolean).join(', ');
-
-          if (exactLocationName) {
-            cachedPickupLocation = exactLocationName;
-            if (isMounted) {
-              setPickup(exactLocationName);
-            }
-          }
+        const label = await reverseGeocodeLabel(coord);
+        if (isMounted && label) {
+          setPickup(label);
         }
-      } catch (error) {
-        // Fallback
+      } catch {
+        // Leave pickup blank so user can search or open map picker
       } finally {
         if (isMounted) {
           setLoadingLocation(false);
@@ -103,78 +145,146 @@ export default function PlanRideScreen() {
     };
   }, [params.pinnedLocation]);
 
-  // Destination predictions with robust search matching any location name
+  // Real global Google Places API (New) autocomplete
   useEffect(() => {
-    if (!destination.trim()) {
+    const query = destination.trim();
+    if (!query) {
       setPredictions([]);
+      setSearchError(null);
+      setLoadingPredictions(false);
       return;
     }
 
-    const fetchPredictions = async () => {
-      setLoadingPredictions(true);
+    let active = true;
+    setLoadingPredictions(true);
+    setSearchError(null);
+
+    const timer = setTimeout(async () => {
       try {
-        const query = destination.toLowerCase();
-        const sampleLocations = [
-          { place_id: '1', description: 'Kisii University Main Campus, Kisii, Kenya' },
-          { place_id: '2', description: 'Kisii Town CBD, Kisii, Kenya' },
-          { place_id: '3', description: 'Milimani Estate, Kisii, Kenya' },
-          { place_id: '4', description: 'Daraja Mbili Market, Kisii, Kenya' },
-          { place_id: '5', description: 'Nairobi CBD, Kenyatta Avenue, Nairobi, Kenya' },
-          { place_id: '6', description: 'Jomo Kenyatta International Airport (JKIA), Nairobi, Kenya' },
-          { place_id: '7', description: 'Westlands Mall, Nairobi, Kenya' },
-          { place_id: '8', description: 'Mombasa Beach Hotel, Mombasa, Kenya' },
-          { place_id: '9', description: 'Nakuru National Park, Nakuru, Kenya' },
-        ];
-        const filtered = sampleLocations.filter(loc => loc.description.toLowerCase().includes(query));
-        setPredictions(filtered.length > 0 ? filtered : [
-          { place_id: 'custom_1', description: `${destination}, Kisii, Kenya` },
-          { place_id: 'custom_2', description: `${destination}, Nairobi, Kenya` },
-        ]);
-      } catch (err) {
-        setPredictions([
-          { place_id: 'fallback_1', description: `${destination}, Kisii, Kenya` },
-        ]);
+        const results = await searchPlaces(query, pickupCoord);
+        if (!active) return;
+        setPredictions(results);
+        if (results.length === 0) {
+          setSearchError('No matching destinations found.');
+        }
+      } catch (err: any) {
+        if (!active) return;
+        setPredictions([]);
+        setSearchError(err?.message || 'Unable to search destinations right now.');
       } finally {
-        setLoadingPredictions(false);
+        if (active) setLoadingPredictions(false);
       }
+    }, 300);
+
+    return () => {
+      active = false;
+      clearTimeout(timer);
     };
+  }, [destination, pickupCoord]);
 
-    const timer = setTimeout(fetchPredictions, 300);
-    return () => clearTimeout(timer);
-  }, [destination]);
+  const navigateWithDestination = useCallback(
+    async (destText: string, destCoord: Coord) => {
+      setDestination(destText);
+      setPredictions([]);
+      setSearchError(null);
 
-  const handleSelectDestination = (destText: string) => {
-    setDestination(destText);
-    setPredictions([]);
+      const nextRecent: RecentSearch[] = [
+        { description: destText, latitude: destCoord.latitude, longitude: destCoord.longitude },
+        ...recentSearches.filter((r) => r.description !== destText),
+      ].slice(0, 6);
+      setRecentSearches(nextRecent);
+      await writeRecentSearches(nextRecent);
 
-    if (!recentSearchesList.includes(destText)) {
-      recentSearchesList = [destText, ...recentSearchesList].slice(0, 5);
-      setRecentSearches(recentSearchesList);
+      let originCoord = pickupCoord;
+      if (!originCoord) {
+        try {
+          const { status } = await Location.requestForegroundPermissionsAsync();
+          if (status === 'granted') {
+            const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+            originCoord = { latitude: loc.coords.latitude, longitude: loc.coords.longitude };
+            setPickupCoord(originCoord);
+          }
+        } catch {
+          // Proceed to choose-ride; user can also pick on map
+        }
+      }
+
+      if (!originCoord) {
+        Alert.alert(
+          'Pickup Location Needed',
+          'Please enable GPS or pick your starting point and destination on the map.',
+          [
+            { text: 'Open Map', onPress: () => router.push('/map-picker') },
+            { text: 'Cancel', style: 'cancel' },
+          ]
+        );
+        return;
+      }
+
+      let distance = '';
+      let duration = '';
+      let fare = '';
+      try {
+        const route = await computeRoadRoute(originCoord, destCoord, 'DRIVE');
+        distance = route.distanceText;
+        duration = route.durationText;
+        fare = formatKsh(calculateFareAmount(route.distanceKm, 'priority'));
+      } catch {
+        // choose-ride will retry fetching the road route
+      }
+
+      router.push({
+        pathname: '/choose-ride',
+        params: {
+          pickup: pickup || 'Current Location',
+          destination: destText,
+          pickupLat: String(originCoord.latitude),
+          pickupLng: String(originCoord.longitude),
+          destLat: String(destCoord.latitude),
+          destLng: String(destCoord.longitude),
+          schedule: scheduleTime,
+          passenger: passengerType,
+          distance,
+          duration,
+          fare,
+        },
+      });
+    },
+    [pickup, pickupCoord, recentSearches, scheduleTime, passengerType]
+  );
+
+  const handleSelectPrediction = async (item: PlacePrediction) => {
+    setSelectingDestination(true);
+    try {
+      const details = await fetchPlaceDetails(item.placeId);
+      if (!details) {
+        throw new Error('Could not resolve coordinates for this place.');
+      }
+      await navigateWithDestination(details.formattedAddress, {
+        latitude: details.latitude,
+        longitude: details.longitude,
+      });
+    } catch (err: any) {
+      Alert.alert('Location Error', err?.message || 'Could not load that destination.');
+    } finally {
+      setSelectingDestination(false);
     }
+  };
 
-    router.push({
-      pathname: '/choose-ride',
-      params: { pickup, destination: destText, schedule: scheduleTime, passenger: passengerType },
+  const handleSelectRecent = async (recent: RecentSearch) => {
+    await navigateWithDestination(recent.description, {
+      latitude: recent.latitude,
+      longitude: recent.longitude,
     });
   };
 
-  const handleClearRecentSearches = () => {
-    recentSearchesList = [];
+  const handleClearRecentSearches = async () => {
     setRecentSearches([]);
+    await writeRecentSearches([]);
   };
 
   const handleSearchDifferentCity = () => {
-    Alert.alert(
-      'Search in a Different City',
-      'Select a target city for your ride:',
-      [
-        { text: 'Kisii', onPress: () => setPickup('Kisii Town CBD, Kenya') },
-        { text: 'Nairobi', onPress: () => setPickup('Nairobi CBD, Kenya') },
-        { text: 'Mombasa', onPress: () => setPickup('Mombasa CBD, Kenya') },
-        { text: 'Nakuru', onPress: () => setPickup('Nakuru Town, Kenya') },
-        { text: 'Cancel', style: 'cancel' },
-      ]
-    );
+    router.push('/map-picker');
   };
 
   const handleSetLocationOnMap = () => {
@@ -248,8 +358,8 @@ export default function PlanRideScreen() {
                 placeholderTextColor={colors.textSecondary}
                 autoFocus={true}
                 onSubmitEditing={() => {
-                  if (destination.trim()) {
-                    handleSelectDestination(destination.trim());
+                  if (predictions.length > 0) {
+                    handleSelectPrediction(predictions[0]);
                   }
                 }}
               />
@@ -268,32 +378,41 @@ export default function PlanRideScreen() {
 
         {/* Suggestions / Recent Searches / Autocomplete Results */}
         <ScrollView contentContainerStyle={styles.resultsContainer} keyboardShouldPersistTaps="handled">
-          {loadingPredictions && (
+          {(loadingPredictions || selectingDestination) && (
             <View style={styles.loadingRow}>
               <ActivityIndicator size="small" color={colors.text} />
-              <ThemedText type="small" style={{ marginLeft: 8 }}>Searching destinations...</ThemedText>
+              <ThemedText type="small" style={{ marginLeft: 8 }}>
+                {selectingDestination ? 'Loading destination route...' : 'Searching destinations...'}
+              </ThemedText>
             </View>
           )}
 
-          {/* Show Predictions when typing */}
+          {destination.trim().length > 0 && !loadingPredictions && searchError && predictions.length === 0 && (
+            <ThemedText type="small" themeColor="textSecondary" style={{ paddingVertical: 8 }}>
+              {searchError}
+            </ThemedText>
+          )}
+
+          {/* Show Real Google Places Predictions when typing */}
           {destination.trim().length > 0 && predictions.map((item) => (
             <Pressable
-              key={item.place_id}
+              key={item.placeId}
               style={styles.resultItem}
-              onPress={() => handleSelectDestination(item.description)}>
+              disabled={selectingDestination}
+              onPress={() => handleSelectPrediction(item)}>
               <View style={styles.resultIconBox}>
                 <Ionicons name="location-outline" size={20} color={colors.textSecondary} />
               </View>
               <View style={styles.resultTextCol}>
-                <ThemedText type="defaultSemiBold">{item.description.split(',')[0]}</ThemedText>
+                <ThemedText type="defaultSemiBold">{item.mainText}</ThemedText>
                 <ThemedText type="small" themeColor="textSecondary" numberOfLines={1}>
-                  {item.description}
+                  {item.secondaryText || item.description}
                 </ThemedText>
               </View>
             </Pressable>
           ))}
 
-          {/* Show Recent Searches when destination input is empty */}
+          {/* Show Persisted Real Recent Searches when destination input is empty */}
           {destination.trim().length === 0 && (
             <View style={{ gap: 8 }}>
               <View style={styles.recentHeaderRow}>
@@ -307,21 +426,21 @@ export default function PlanRideScreen() {
 
               {recentSearches.length === 0 ? (
                 <ThemedText type="small" themeColor="textSecondary" style={{ fontStyle: 'italic', paddingVertical: 4 }}>
-                  No recent searches. Start typing to search destinations!
+                  No recent searches yet. Type any destination worldwide to search!
                 </ThemedText>
               ) : (
                 recentSearches.map((recent, index) => (
                   <Pressable
-                    key={index}
+                    key={`${recent.description}-${index}`}
                     style={styles.resultItem}
-                    onPress={() => handleSelectDestination(recent)}>
+                    onPress={() => handleSelectRecent(recent)}>
                     <View style={styles.resultIconBox}>
                       <Ionicons name="time-outline" size={20} color={colors.textSecondary} />
                     </View>
                     <View style={styles.resultTextCol}>
-                      <ThemedText type="defaultSemiBold">{recent.split(',')[0]}</ThemedText>
+                      <ThemedText type="defaultSemiBold">{recent.description.split(',')[0]}</ThemedText>
                       <ThemedText type="small" themeColor="textSecondary" numberOfLines={1}>
-                        {recent}
+                        {recent.description}
                       </ThemedText>
                     </View>
                   </Pressable>
@@ -409,7 +528,7 @@ export default function PlanRideScreen() {
                 onDateChange={setAppointmentDate}
                 timeValue={appointmentTime}
                 onTimeChange={setAppointmentTime}
-                onConfirm={() => {
+                onConfirm={async () => {
                   if (!appointmentDate || !appointmentTime) {
                     Alert.alert('Missing Fields', 'Please select both appointment date and time.');
                     return;
@@ -419,13 +538,12 @@ export default function PlanRideScreen() {
                   setCalendarModalVisible(false);
 
                   if (destination.trim()) {
-                    addScheduledBooking({
-                      pickup,
+                    await addScheduledBooking({
+                      pickup: pickup || 'Current Location',
                       destination: destination.trim(),
                       date: appointmentDate,
                       time: appointmentTime,
                       passengerType,
-                      fare: 'Ksh 450.00',
                     });
                     Alert.alert(
                       'Ride Scheduled Successfully! 🗓️',

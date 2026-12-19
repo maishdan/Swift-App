@@ -14,8 +14,8 @@ export default function StorePickupScreen() {
   const colors = useTheme();
   const scheme = useColorScheme();
 
-  const [storeAddress, setStoreAddress] = useState('Naivas Supermarket, Kisii CBD');
-  const [deliveryAddress, setDeliveryAddress] = useState('Milimani Estate, Kisii');
+  const [storeAddress, setStoreAddress] = useState('Select store location on map');
+  const [deliveryAddress, setDeliveryAddress] = useState('Select delivery address on map');
 
   // Pickup Details
   const [pickupCode, setPickupCode] = useState('');

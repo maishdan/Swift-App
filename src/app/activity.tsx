@@ -1,13 +1,16 @@
-import React, { useState } from 'react';
-import { StyleSheet, ScrollView, View, Pressable, Image, Modal, Alert } from 'react-native';
+import React, { useState, useCallback } from 'react';
+import { StyleSheet, ScrollView, View, Pressable, Image, Modal, Alert, ActivityIndicator } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { router } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { BottomTabInset, MaxContentWidth, Spacing, Colors } from '@/constants/theme';
 import { useColorScheme } from 'react-native';
+import { useAuth } from '@/context/AuthContext';
+import { supabase } from '@/utils/supabase/client';
+import { formatKsh } from '@/utils/maps';
 
 interface ActivityItem {
   id: string;
@@ -25,85 +28,115 @@ interface ActivityItem {
   distance: string;
 }
 
-const initialActivities: ActivityItem[] = [
-  {
-    id: '1',
-    type: 'ride',
-    title: 'VIP Airport Transfer',
-    pickup: 'Kisii CBD, Kenya',
-    destination: 'JKIA Airport, Nairobi',
-    date: 'Today, 2:15 PM',
-    amount: 'Ksh 2,500.00',
-    status: 'Completed',
-    statusColor: '#16a34a',
-    image: require('@/assets/images/vip.png'),
+function mapRideRowToActivity(row: any): ActivityItem {
+  const service = String(row.service_type || 'Swift Ride');
+  const lower = service.toLowerCase();
+  let type: ActivityItem['type'] = 'ride';
+  let image = require('@/assets/images/car.png');
+
+  if (lower.includes('courier') || lower.includes('parcel')) {
+    type = 'courier';
+    image = require('@/assets/images/carrier.png');
+  } else if (lower.includes('boda')) {
+    type = 'ride';
+    image = require('@/assets/images/rider.png');
+  } else if (lower.includes('vip')) {
+    type = 'ride';
+    image = require('@/assets/images/vip.png');
+  } else if (lower.includes('store') || lower.includes('pickup')) {
+    type = 'shop';
+    image = require('@/assets/images/pick.png');
+  }
+
+  const rawStatus = String(row.status || 'requested');
+  const statusLabel = rawStatus.charAt(0).toUpperCase() + rawStatus.slice(1);
+  const statusColor =
+    rawStatus === 'completed'
+      ? '#16a34a'
+      : rawStatus === 'cancelled'
+        ? '#dc2626'
+        : '#2563eb';
+
+  const dateText = row.created_at
+    ? new Date(row.created_at).toLocaleString([], {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : '';
+
+  return {
+    id: row.id,
+    type,
+    title: service,
+    pickup: row.pickup_address || 'Unknown pickup',
+    destination: row.destination_address || 'Unknown destination',
+    date: dateText,
+    amount: formatKsh(Number(row.fare) || 0),
+    status: statusLabel,
+    statusColor,
+    image,
     paymentMethod: 'M-Pesa',
-    driverName: 'David Ochieng (KCD 892A)',
-    distance: '310.5 km',
-  },
-  {
-    id: '2',
-    type: 'courier',
-    title: 'Courier Package Delivery',
-    pickup: 'Daraja Mbili Market, Kisii',
-    destination: 'Milimani Estate, Kisii',
-    date: 'Yesterday, 4:30 PM',
-    amount: 'Ksh 350.00',
-    status: 'Delivered',
-    statusColor: '#16a34a',
-    image: require('@/assets/images/carrier.png'),
-    paymentMethod: 'Cash on Delivery',
-    driverName: 'Samuel Mwangi (SafeBoda)',
-    distance: '4.8 km',
-  },
-  {
-    id: '3',
-    type: 'ride',
-    title: 'Safe Boda Motorbike',
-    pickup: 'Kisii University Main Campus',
-    destination: 'Kisii Town CBD',
-    date: '3 days ago',
-    amount: 'Ksh 250.00',
-    status: 'Completed',
-    statusColor: '#16a34a',
-    image: require('@/assets/images/rider.png'),
-    paymentMethod: 'M-Pesa',
-    driverName: 'Peter Kamau (Boda #412)',
-    distance: '3.2 km',
-  },
-  {
-    id: '4',
-    type: 'shop',
-    title: 'Naivas Store Pickup',
-    pickup: 'Naivas Supermarket, Kisii',
-    destination: 'Milimani Estate, Kisii',
-    date: 'Last week',
-    amount: 'Ksh 450.00',
-    status: 'Completed',
-    statusColor: '#16a34a',
-    image: require('@/assets/images/pick.png'),
-    paymentMethod: 'M-Pesa',
-    driverName: 'John Njoroge',
-    distance: '5.1 km',
-  },
-];
+    driverName: row.driver_id ? 'Assigned Driver' : 'Pending Assignment',
+    distance: '--',
+  };
+}
 
 export default function ActivityScreen() {
   const scheme = useColorScheme();
   const colors = Colors[scheme === 'dark' ? 'dark' : 'light'];
+  const { user } = useAuth();
 
-  const [activities, setActivities] = useState<ActivityItem[]>(initialActivities);
+  const [activities, setActivities] = useState<ActivityItem[]>([]);
+  const [loading, setLoading] = useState(true);
   const [activeFilter, setActiveFilter] = useState<'all' | 'ride' | 'courier' | 'shop'>('all');
   const [selectedActivity, setSelectedActivity] = useState<ActivityItem | null>(null);
 
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      if (!user) {
+        setActivities([]);
+        setLoading(false);
+        return;
+      }
+
+      (async () => {
+        setLoading(true);
+        try {
+          const { data, error } = await supabase
+            .from('rides')
+            .select('*')
+            .eq('customer_id', user.id)
+            .order('created_at', { ascending: false });
+          if (!active) return;
+          if (!error && Array.isArray(data)) {
+            setActivities(data.map(mapRideRowToActivity));
+          } else {
+            setActivities([]);
+          }
+        } catch {
+          if (active) setActivities([]);
+        } finally {
+          if (active) setLoading(false);
+        }
+      })();
+
+      return () => {
+        active = false;
+      };
+    }, [user])
+  );
+
   const handleClearHistory = () => {
     Alert.alert(
-      'Clear Activity History',
-      'Are you sure you want to clear all recent activity history?',
+      'Hide Activity List',
+      'Clear the currently displayed activity items?',
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Clear All',
+          text: 'Clear View',
           style: 'destructive',
           onPress: () => setActivities([]),
         },
@@ -160,8 +193,15 @@ export default function ActivityScreen() {
             ))}
           </View>
 
-          {/* Empty State */}
-          {filteredActivities.length === 0 ? (
+          {/* Loading / Empty State */}
+          {loading ? (
+            <View style={styles.emptyContainer}>
+              <ActivityIndicator size="large" color="#2563eb" />
+              <ThemedText type="small" themeColor="textSecondary" style={{ marginTop: 12 }}>
+                Loading your activity...
+              </ThemedText>
+            </View>
+          ) : filteredActivities.length === 0 ? (
             <View style={styles.emptyContainer}>
               <Ionicons name="time-outline" size={64} color="#9ca3af" />
               <ThemedText type="defaultSemiBold" style={{ fontSize: 18, marginTop: 12 }}>

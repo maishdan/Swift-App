@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Swift",
+    "name": "Swift Customer",
     "slug": "swift-ke",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -20,15 +20,17 @@
         "backgroundColor": "#0B0F1A",
         "foregroundImage": "./assets/images/icon.png"
       },
-      "config": {
-        "googleMaps": {
-          "apiKey": "EXPO_PUBLIC_GOOGLE_MAPS_API_KEY"
-        }
-      },
+      "permissions": [
+        "INTERNET",
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_COARSE_LOCATION",
+        "USE_BIOMETRIC",
+        "USE_FINGERPRINT"
+      ],
       "predictiveBackGestureEnabled": false
     },
     "web": {
-      "output": "static",
+      "output": "single",
       "favicon": "./assets/images/favicon.png"
     },
     "plugins": [

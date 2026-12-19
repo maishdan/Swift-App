@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { StyleSheet, View, Pressable, ScrollView, Dimensions, Platform, PanResponder, Animated, Image, Alert } from 'react-native';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { StyleSheet, View, Pressable, ScrollView, Dimensions, Platform, PanResponder, Animated, Image, Alert, ActivityIndicator } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { router, useLocalSearchParams } from 'expo-router';
@@ -8,6 +8,22 @@ import { ThemedText } from '@/components/themed-text';
 import { Colors, Spacing } from '@/constants/theme';
 import { useColorScheme } from 'react-native';
 import { addScheduledBooking } from '@/constants/scheduled-store';
+import { useAuth } from '@/context/AuthContext';
+import { supabase } from '@/utils/supabase/client';
+import { WebInteractiveMap } from '@/components/WebInteractiveMap';
+import {
+  Coord,
+  TravelMode,
+  SpeedBump,
+  computeRoadRoute,
+  fetchSpeedBumpsAlongRoute,
+  getRouteMidpoint,
+  calculateFareAmount,
+  formatKsh,
+  formatArrivalTime,
+  formatDuration,
+  isValidCoord,
+} from '@/utils/maps';
 
 let MapView: any = null;
 let Marker: any = null;
@@ -110,24 +126,53 @@ export default function ChooseRideScreen() {
   const colors = useTheme();
   const scheme = useColorScheme();
   const params = useLocalSearchParams();
+  const { user } = useAuth();
 
-  const pickup = (params.pickup as string) || 'Kisii Town, Kenya';
-  const destination = (params.destination as string) || 'Kisii University Main Campus';
+  const pickup = (params.pickup as string) || 'Selected Pickup';
+  const destination = (params.destination as string) || 'Selected Destination';
+
+  const parsedPickupLat = parseFloat(params.pickupLat as string);
+  const parsedPickupLng = parseFloat(params.pickupLng as string);
+  const parsedDestLat = parseFloat(params.destLat as string);
+  const parsedDestLng = parseFloat(params.destLng as string);
+
+  const hasValidRouteCoords =
+    isValidCoord(parsedPickupLat, parsedPickupLng) && isValidCoord(parsedDestLat, parsedDestLng);
+
+  // Persist route endpoints in state so switching ride types keeps the destination
+  const [routeEndpoints] = useState<{ start: Coord | null; end: Coord | null }>({
+    start: hasValidRouteCoords ? { latitude: parsedPickupLat, longitude: parsedPickupLng, label: pickup } : null,
+    end: hasValidRouteCoords ? { latitude: parsedDestLat, longitude: parsedDestLng, label: destination } : null,
+  });
 
   const [selectedRide, setSelectedRide] = useState('priority');
-  const [paymentMethod, setPaymentMethod] = useState('M-Pesa / Cash');
   const [isClient, setIsClient] = useState(false);
+
+  // Real road route state
+  const [routeCoordinates, setRouteCoordinates] = useState<Coord[]>([]);
+  const [routeDistanceKm, setRouteDistanceKm] = useState<number>(() => {
+    const d = parseFloat(String(params.distance || ''));
+    return Number.isFinite(d) && d > 0 ? d : 0;
+  });
+  const [routeDurationSec, setRouteDurationSec] = useState<number>(0);
+  const [routeDistanceText, setRouteDistanceText] = useState<string>((params.distance as string) || '');
+  const [routeDurationText, setRouteDurationText] = useState<string>((params.duration as string) || '');
+  const [loadingRoute, setLoadingRoute] = useState(false);
+  const [routeError, setRouteError] = useState<string | null>(null);
+  const [speedBumps, setSpeedBumps] = useState<SpeedBump[]>([]);
+  const [regionDelta, setRegionDelta] = useState(0.02);
 
   // Departure Time & Seat Selection State
   const [departure, setDeparture] = useState('now');
   const [seats, setSeats] = useState(1);
-  const timeSlots = generateTimeSlots();
+  const timeSlots = useMemo(() => generateTimeSlots(), []);
 
   const mapRef = useRef<any>(null);
+  const routeRequestIdRef = useRef(0);
 
   // Bottom sheet height animation (taller default to show options immediately)
   const minHeight = height * 0.45;
-  const normalHeight = height * 0.75;
+  const normalHeight = height * 0.72;
   const maxHeight = height * 0.92;
 
   const sheetHeight = useRef(new Animated.Value(normalHeight)).current;
@@ -136,39 +181,58 @@ export default function ChooseRideScreen() {
     setIsClient(true);
   }, []);
 
-  const startCoord = { latitude: -0.6817, longitude: 34.7679 };
-  const endCoord = { latitude: -0.7000, longitude: 34.7800 };
+  const activeTravelMode: TravelMode =
+    selectedRide === 'boda' || selectedRide === 'courier' ? 'TWO_WHEELER' : 'DRIVE';
 
-  const generateRoadPath = (start: { latitude: number, longitude: number }, end: { latitude: number, longitude: number }) => {
-    const points = [];
-    const steps = 18;
-    for (let i = 0; i <= steps; i++) {
-      const t = i / steps;
-      const lat = start.latitude + (end.latitude - start.latitude) * t + Math.sin(t * Math.PI * 2.5) * 0.004;
-      const lng = start.longitude + (end.longitude - start.longitude) * t + Math.cos(t * Math.PI * 1.5) * 0.004;
-      points.push({ latitude: lat, longitude: lng });
-    }
-    return points;
-  };
-
-  const routeCoordinates = generateRoadPath(startCoord, endCoord);
-
-  // Auto-fit map to road route when loaded
+  // Fetch real road-following route whenever endpoints or travel mode change
   useEffect(() => {
-    if (isClient && Platform.OS !== 'web' && mapRef.current) {
-      const timer = setTimeout(() => {
-        try {
-          mapRef.current?.fitToCoordinates(routeCoordinates, {
-            edgePadding: { top: 80, right: 50, bottom: height * 0.5, left: 50 },
-            animated: true,
-          });
-        } catch (err) {
-          // Ignore if map ref not ready
-        }
-      }, 600);
-      return () => clearTimeout(timer);
+    if (!routeEndpoints.start || !routeEndpoints.end) {
+      setRouteError('Missing coordinates. Please pick pickup and destination again.');
+      return;
     }
-  }, [isClient]);
+
+    const requestId = ++routeRequestIdRef.current;
+    setLoadingRoute(true);
+    setRouteError(null);
+
+    computeRoadRoute(routeEndpoints.start, routeEndpoints.end, activeTravelMode)
+      .then((route) => {
+        if (requestId !== routeRequestIdRef.current) return;
+        setRouteCoordinates(route.coordinates);
+        setRouteDistanceKm(route.distanceKm);
+        setRouteDurationSec(route.durationSeconds);
+        setRouteDistanceText(route.distanceText);
+        setRouteDurationText(route.durationText);
+
+        fetchSpeedBumpsAlongRoute(route.coordinates).then((bumps) => {
+          if (requestId === routeRequestIdRef.current) {
+            setSpeedBumps(bumps);
+          }
+        });
+
+        if (Platform.OS !== 'web' && mapRef.current && route.coordinates.length >= 2) {
+          setTimeout(() => {
+            try {
+              mapRef.current?.fitToCoordinates(route.coordinates, {
+                edgePadding: { top: 80, right: 50, bottom: height * 0.5, left: 50 },
+                animated: true,
+              });
+            } catch {
+              // Ignore if map ref isn't ready
+            }
+          }, 300);
+        }
+      })
+      .catch((err: any) => {
+        if (requestId !== routeRequestIdRef.current) return;
+        setRouteError(err?.message || 'Could not load road route.');
+      })
+      .finally(() => {
+        if (requestId === routeRequestIdRef.current) {
+          setLoadingRoute(false);
+        }
+      });
+  }, [routeEndpoints.start, routeEndpoints.end, activeTravelMode]);
 
   const panResponder = useRef(
     PanResponder.create({
@@ -201,136 +265,378 @@ export default function ChooseRideScreen() {
     })
   ).current;
 
-  // Custom vehicle icons & hierarchical pricing
-  const rideOptions: RideOption[] = [
-    {
-      id: 'vip',
-      name: 'VIP Chauffeur',
-      time: '6:45 PM',
-      eta: '5 min',
-      price: 'Ksh 2,500.00',
-      badge: 'Luxury',
-      image: require('@/assets/images/vip.png'),
-      seats: '👤 4',
-      travelMode: 'DRIVE',
-    },
-    {
-      id: 'priority',
-      name: 'Swift Priority',
-      time: '6:46 PM',
-      eta: '9 min',
-      price: 'Ksh 1,200.00',
-      badge: 'Faster',
-      image: require('@/assets/images/car.png'),
-      seats: '👤 4',
-      travelMode: 'DRIVE',
-    },
-    {
-      id: 'swiftx',
-      name: 'Swift Car',
-      time: '6:47 PM',
-      eta: '11 min',
-      price: 'Ksh 950.00',
-      image: require('@/assets/images/car.png'),
-      seats: '👤 4',
-      travelMode: 'DRIVE',
-    },
-    {
-      id: 'boda',
-      name: 'Swift Boda',
-      time: '6:42 PM',
-      eta: '4 min',
-      price: 'Ksh 250.00',
-      image: require('@/assets/images/rider.png'),
-      seats: '👤 1',
-      travelMode: 'TWO_WHEELER',
-    },
-    {
-      id: 'courier',
-      name: 'Courier Parcel',
-      time: '6:43 PM',
-      eta: '6 min',
-      price: 'Ksh 350.00',
-      originalPrice: 'Ksh 500.00',
-      image: require('@/assets/images/carrier.png'),
-      travelMode: 'TWO_WHEELER',
-    },
-  ];
+  // Dynamic prices and ETAs derived from the real road route
+  const rideOptions: RideOption[] = useMemo(() => {
+    const hasDistance = routeDistanceKm > 0;
+    const driveEta = routeDurationSec > 0 ? formatDuration(routeDurationSec) : routeDurationText || '--';
+    const arrivalStr = routeDurationSec > 0 ? formatArrivalTime(routeDurationSec) : '--';
+
+    const priceFor = (id: string) =>
+      hasDistance ? formatKsh(calculateFareAmount(routeDistanceKm, id)) : (params.fare as string) || '--';
+
+    return [
+      {
+        id: 'vip',
+        name: 'VIP Chauffeur',
+        time: arrivalStr,
+        eta: driveEta,
+        price: priceFor('vip'),
+        badge: 'Luxury',
+        image: require('@/assets/images/vip.png'),
+        seats: '👤 4',
+        travelMode: 'DRIVE',
+      },
+      {
+        id: 'priority',
+        name: 'Swift Priority',
+        time: arrivalStr,
+        eta: driveEta,
+        price: priceFor('priority'),
+        badge: 'Faster',
+        image: require('@/assets/images/car.png'),
+        seats: '👤 4',
+        travelMode: 'DRIVE',
+      },
+      {
+        id: 'swiftx',
+        name: 'Swift Car',
+        time: arrivalStr,
+        eta: driveEta,
+        price: priceFor('swiftx'),
+        image: require('@/assets/images/car.png'),
+        seats: '👤 4',
+        travelMode: 'DRIVE',
+      },
+      {
+        id: 'boda',
+        name: 'Swift Boda',
+        time: arrivalStr,
+        eta: driveEta,
+        price: priceFor('boda'),
+        image: require('@/assets/images/rider.png'),
+        seats: '👤 1',
+        travelMode: 'TWO_WHEELER',
+      },
+      {
+        id: 'courier',
+        name: 'Courier Parcel',
+        time: arrivalStr,
+        eta: driveEta,
+        price: priceFor('courier'),
+        image: require('@/assets/images/carrier.png'),
+        travelMode: 'TWO_WHEELER',
+      },
+    ];
+  }, [routeDistanceKm, routeDurationSec, routeDurationText, params.fare]);
 
   const currentRide = rideOptions.find(r => r.id === selectedRide) || rideOptions[1];
   const isBoda = currentRide.travelMode === 'TWO_WHEELER';
   const isCourier = selectedRide === 'courier';
   const activeAmenities = RIDE_AMENITIES[selectedRide] || RIDE_AMENITIES['priority'];
 
-  const handleConfirmRide = () => {
+  const [submittingRide, setSubmittingRide] = useState(false);
+
+  const handleCancelBeforePay = () => {
+    Alert.alert(
+      'Cancel Ride?',
+      'You have not paid yet. Return to the map?',
+      [
+        { text: 'Stay', style: 'cancel' },
+        {
+          text: 'Yes, Cancel',
+          style: 'destructive',
+          onPress: () => {
+            if (router.canGoBack()) {
+              router.back();
+            } else {
+              router.replace('/map-picker');
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const handleSelectRideOption = (optionId: string) => {
+    setSelectedRide(optionId);
+    // Smoothly zoom/fit from pickup to destination along the real road route
+    if (Platform.OS !== 'web' && mapRef.current && routeCoordinates.length >= 2) {
+      setTimeout(() => {
+        try {
+          mapRef.current?.fitToCoordinates(routeCoordinates, {
+            edgePadding: { top: 90, right: 50, bottom: height * 0.45, left: 50 },
+            animated: true,
+          });
+        } catch {
+          // Ignore if map ref isn't ready
+        }
+      }, 150);
+    }
+  };
+
+  const handleConfirmRide = async () => {
+    if (submittingRide) return;
     const isImmediate = departure === 'now';
     const dateStr = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-    const timeStr = isImmediate ? 'Now' : new Date(departure).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+    const timeStr = isImmediate
+      ? 'Now'
+      : new Date(departure).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+    const numericFare = routeDistanceKm > 0 ? calculateFareAmount(routeDistanceKm, currentRide.id) : 0;
 
     if (!isImmediate) {
-      addScheduledBooking({
+      await addScheduledBooking({
         pickup,
         destination,
         date: dateStr,
         time: timeStr,
         passengerType: isCourier ? 'Parcel Delivery' : `For me (${isBoda ? 1 : seats} seat${!isBoda && seats > 1 ? 's' : ''})`,
-        fare: currentRide.price,
+        fare: currentRide.price !== '--' ? currentRide.price : undefined,
+        pickupLat: routeEndpoints.start?.latitude,
+        pickupLng: routeEndpoints.start?.longitude,
+        destLat: routeEndpoints.end?.latitude,
+        destLng: routeEndpoints.end?.longitude,
       });
       Alert.alert(
         'Ride Scheduled Successfully! 🗓️',
-        `Your ${currentRide.name} for ${dateStr} at ${timeStr} has been added to your Scheduled reservations page.`,
+        `Your ${currentRide.name} for ${dateStr} at ${timeStr} has been saved to your Scheduled reservations page.`,
         [{ text: 'View Scheduled', onPress: () => router.push('/reserve') }]
       );
-    } else {
-      Alert.alert(
-        'Ride Dispatched! 🚖',
-        `Your ${currentRide.name} is dispatched immediately. Driver is on the way!`
-      );
-      router.push('/');
+      return;
+    }
+
+    if (!user) {
+      Alert.alert('Sign In Required', 'Please sign in before paying for a ride.');
+      return;
+    }
+    if (!routeEndpoints.start || !routeEndpoints.end) {
+      Alert.alert('Missing Route', 'Please select your pickup and destination on the map first.');
+      return;
+    }
+    if (numericFare < 1) {
+      Alert.alert('Calculating Fare', 'Please wait for the road route fare to finish calculating.');
+      return;
+    }
+
+    setSubmittingRide(true);
+    try {
+      const durationMinutes = routeDurationSec > 0 ? Math.max(1, Math.round(routeDurationSec / 60)) : 1;
+      const fullPayload = {
+        customer_id: user.id,
+        pickup_address: pickup,
+        destination_address: destination,
+        pickup_lat: routeEndpoints.start.latitude,
+        pickup_lng: routeEndpoints.start.longitude,
+        dropoff_lat: routeEndpoints.end.latitude,
+        dropoff_lng: routeEndpoints.end.longitude,
+        service_type: currentRide.name,
+        ride_type: currentRide.id,
+        travel_mode: activeTravelMode,
+        distance_km: Number(routeDistanceKm.toFixed(2)),
+        duration_minutes: durationMinutes,
+        fare: numericFare,
+        payment_status: 'pending',
+        status: 'pending_payment',
+      };
+
+      let createdRideId: string | null = null;
+      let { data, error } = await supabase
+        .from('rides')
+        .insert(fullPayload)
+        .select('id')
+        .single();
+
+      // If Supabase schema cache hasn't been refreshed/migrated yet (e.g. missing distance_km),
+      // retry cleanly with core rides columns so the user isn't blocked.
+      if (error && (error.code === 'PGRST204' || /schema cache|column .* of 'rides'/i.test(error.message))) {
+        const fallbackRes = await supabase
+          .from('rides')
+          .insert({
+            customer_id: user.id,
+            pickup_address: pickup,
+            destination_address: destination,
+            service_type: currentRide.name,
+            fare: numericFare,
+            status: 'requested',
+          })
+          .select('id')
+          .single();
+        data = fallbackRes.data;
+        error = fallbackRes.error;
+      }
+
+      createdRideId = data?.id || null;
+
+      if (error || !createdRideId) {
+        Alert.alert(
+          'Could Not Create Ride',
+          error?.message || 'Run supabase/migrations/20261219_realtime_rides_mpesa.sql in Supabase SQL Editor and reload the schema.'
+        );
+        return;
+      }
+
+      router.push({
+        pathname: '/payment',
+        params: {
+          rideId: createdRideId,
+          amount: String(numericFare),
+          rideName: currentRide.name,
+          pickup,
+          destination,
+          travelMode: activeTravelMode,
+        },
+      });
+    } finally {
+      setSubmittingRide(false);
     }
   };
+
+  const initialRegion = routeEndpoints.start
+    ? {
+        latitude: routeEndpoints.end
+          ? (routeEndpoints.start.latitude + routeEndpoints.end.latitude) / 2
+          : routeEndpoints.start.latitude,
+        longitude: routeEndpoints.end
+          ? (routeEndpoints.start.longitude + routeEndpoints.end.longitude) / 2
+          : routeEndpoints.start.longitude,
+        latitudeDelta: routeEndpoints.end
+          ? Math.max(0.02, Math.abs(routeEndpoints.start.latitude - routeEndpoints.end.latitude) * 2.2)
+          : 0.02,
+        longitudeDelta: routeEndpoints.end
+          ? Math.max(0.02, Math.abs(routeEndpoints.start.longitude - routeEndpoints.end.longitude) * 2.2)
+          : 0.02,
+      }
+    : undefined;
 
   return (
     <View style={styles.container}>
       {/* Map Background */}
       <View style={styles.mapBackground}>
-        {isClient && Platform.OS !== 'web' && MapView ? (
+        {isClient && Platform.OS !== 'web' && MapView && initialRegion ? (
           <MapView
             ref={mapRef}
             style={styles.map}
             provider="google"
-            initialRegion={{
-              latitude: -0.6900,
-              longitude: 34.7740,
-              latitudeDelta: 0.05,
-              longitudeDelta: 0.05,
+            initialRegion={initialRegion}
+            showsUserLocation={true}
+            showsTraffic={true}
+            onRegionChangeComplete={(reg: any) => {
+              if (typeof reg?.latitudeDelta === 'number') {
+                setRegionDelta(reg.latitudeDelta);
+              }
             }}>
-            <Marker coordinate={routeCoordinates[0]} title="Pickup" description={pickup} />
-            <Marker coordinate={routeCoordinates[routeCoordinates.length - 1]} title="Destination" description={destination} />
-            <Polyline coordinates={routeCoordinates} strokeColor="#111827" strokeWidth={6} />
+            {routeEndpoints.start && (
+              <Marker
+                coordinate={{ latitude: routeEndpoints.start.latitude, longitude: routeEndpoints.start.longitude }}
+                title="Pickup"
+                description={pickup}
+                pinColor="#2563eb"
+              />
+            )}
+            {routeEndpoints.end && (
+              <Marker
+                coordinate={{ latitude: routeEndpoints.end.latitude, longitude: routeEndpoints.end.longitude }}
+                title="Destination"
+                description={destination}
+                pinColor="#dc2626"
+              />
+            )}
+            {routeCoordinates.length >= 2 && (
+              <>
+                <Polyline
+                  coordinates={routeCoordinates}
+                  strokeColor="#065f46"
+                  strokeWidth={9}
+                  lineCap="round"
+                  lineJoin="round"
+                  geodesic={true}
+                />
+                <Polyline
+                  coordinates={routeCoordinates}
+                  strokeColor="#22c55e"
+                  strokeWidth={5}
+                  lineCap="round"
+                  lineJoin="round"
+                  geodesic={true}
+                />
+                {getRouteMidpoint(routeCoordinates) && routeDurationSec > 0 && (
+                  <Marker
+                    coordinate={getRouteMidpoint(routeCoordinates)!}
+                    anchor={{ x: 0.5, y: 0.5 }}
+                    tracksViewChanges={false}>
+                    <View style={styles.routeEtaBubble}>
+                      <ThemedText style={styles.routeEtaText}>
+                        {formatDuration(routeDurationSec)}
+                      </ThemedText>
+                      <ThemedText style={styles.routeEtaSub}>
+                        Arrive {formatArrivalTime(routeDurationSec)}
+                      </ThemedText>
+                    </View>
+                  </Marker>
+                )}
+              </>
+            )}
+            {regionDelta < 0.03 &&
+              speedBumps.map((bump) => (
+                <Marker
+                  key={bump.id}
+                  coordinate={{ latitude: bump.latitude, longitude: bump.longitude }}
+                  anchor={{ x: 0.5, y: 0.5 }}
+                  title="Speed Bump"
+                  description={`Traffic calming (${bump.kind})`}>
+                  <View style={styles.speedBumpBadge}>
+                    <MaterialCommunityIcons name="speedometer-slow" size={13} color="#78350f" />
+                  </View>
+                </Marker>
+              ))}
           </MapView>
         ) : (
-          <View style={styles.webMapBackground}>
-            <View style={styles.roadCurvedLineMock} />
-            <View style={[styles.mapPin, { top: '35%', left: '30%' }]}>
-              <View style={styles.pinCircleBlack}>
-                <Ionicons name="location" size={14} color="#fff" />
-              </View>
-            </View>
-            <View style={[styles.mapPin, { top: '25%', left: '72%' }]}>
-              <View style={styles.pinCircleSquare}>
-                <View style={styles.blackSquareInner} />
-              </View>
-            </View>
-          </View>
+          <WebInteractiveMap
+            center={routeEndpoints.start}
+            pickup={routeEndpoints.start}
+            destination={routeEndpoints.end}
+            routeCoords={routeCoordinates}
+            etaLabel={routeDurationSec > 0 ? formatDuration(routeDurationSec) : routeDurationText}
+            etaSubLabel={routeDurationSec > 0 ? `Arrive ${formatArrivalTime(routeDurationSec)}` : ''}
+            speedBumps={speedBumps}
+            fitPaddingBottom={140}
+          />
         )}
       </View>
 
-      {/* Back Button */}
+      {/* Cancel Ride + Live Navigation Button */}
       <SafeAreaView style={styles.topOverlay} edges={['top']}>
-        <Pressable onPress={() => router.push('/plan-ride')} style={styles.backButton}>
-          <Ionicons name="arrow-back" size={22} color="#000" />
-        </Pressable>
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+          <Pressable onPress={handleCancelBeforePay} style={styles.cancelPillTop}>
+            <Ionicons name="close" size={18} color="#dc2626" />
+            <ThemedText style={{ color: '#dc2626', fontWeight: '700', fontSize: 13 }}>
+              Cancel
+            </ThemedText>
+          </Pressable>
+
+          {routeEndpoints.start && routeEndpoints.end && (
+            <Pressable
+              style={styles.startNavButton}
+              onPress={() =>
+                router.push({
+                  pathname: '/navigate',
+                  params: {
+                    pickup,
+                    destination,
+                    pickupLat: String(routeEndpoints.start!.latitude),
+                    pickupLng: String(routeEndpoints.start!.longitude),
+                    destLat: String(routeEndpoints.end!.latitude),
+                    destLng: String(routeEndpoints.end!.longitude),
+                    travelMode: activeTravelMode,
+                  },
+                })
+              }>
+              <Ionicons name="navigate" size={16} color="#fff" />
+              <ThemedText style={styles.startNavButtonText}>
+                Start Navigation
+              </ThemedText>
+            </Pressable>
+          )}
+        </View>
       </SafeAreaView>
 
       {/* Draggable Bottom Sheet */}
@@ -427,7 +733,7 @@ export default function ChooseRideScreen() {
                 <Pressable
                   key={option.id}
                   style={[styles.rideCard, isSelected && styles.selectedRideCard]}
-                  onPress={() => setSelectedRide(option.id)}>
+                  onPress={() => handleSelectRideOption(option.id)}>
 
                   <View style={styles.rideCardLeft}>
                     <Image source={option.image} style={styles.rideOptionImage} resizeMode="contain" />
@@ -466,19 +772,30 @@ export default function ChooseRideScreen() {
 
         {/* Fixed Action Area Above Bottom Sheet */}
         <View style={styles.fixedActionArea}>
-          <Pressable style={styles.paymentSelector}>
+          <View style={styles.paymentSelector}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <MaterialCommunityIcons name="wallet-outline" size={20} color="#2563eb" />
-              <ThemedText type="defaultSemiBold">{paymentMethod}</ThemedText>
+              <MaterialCommunityIcons name="cellphone-check" size={20} color="#15803d" />
+              <ThemedText type="defaultSemiBold" style={{ color: '#15803d' }}>
+                Lipa Na M-Pesa
+              </ThemedText>
             </View>
-            <Ionicons name="chevron-forward" size={16} color="#6b7280" />
-          </Pressable>
+            <View style={{ backgroundColor: '#dcfce7', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8 }}>
+              <ThemedText style={{ color: '#15803d', fontSize: 11, fontWeight: '700' }}>
+                M-Pesa Only
+              </ThemedText>
+            </View>
+          </View>
 
           <Pressable
-            style={styles.actionButton}
+            style={[styles.actionButton, submittingRide && { opacity: 0.7 }]}
+            disabled={submittingRide}
             onPress={handleConfirmRide}>
             <ThemedText type="defaultSemiBold" style={styles.actionButtonText}>
-              {departure === 'now' ? `Choose ${currentRide.name}` : `Schedule ${currentRide.name}`}
+              {submittingRide
+                ? 'Preparing Payment...'
+                : departure === 'now'
+                  ? `Confirm & Pay • ${currentRide.price}`
+                  : `Schedule ${currentRide.name}`}
             </ThemedText>
           </Pressable>
         </View>
@@ -760,5 +1077,74 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 15,
     fontWeight: 'bold',
+  },
+  startNavButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#16a34a',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 22,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.25,
+    shadowRadius: 4,
+    elevation: 5,
+  },
+  cancelPillTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#fff',
+    borderWidth: 1,
+    borderColor: '#fecaca',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 20,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.2,
+    shadowRadius: 4,
+    elevation: 5,
+  },
+  startNavButtonText: {
+    color: '#fff',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  routeEtaBubble: {
+    backgroundColor: '#064e3b',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 12,
+    borderWidth: 1.5,
+    borderColor: '#fff',
+    alignItems: 'center',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.25,
+    shadowRadius: 4,
+    elevation: 5,
+  },
+  routeEtaText: {
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  routeEtaSub: {
+    color: '#a7f3d0',
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  speedBumpBadge: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: '#fef08a',
+    borderWidth: 1.5,
+    borderColor: '#b45309',
+    justifyContent: 'center',
+    alignItems: 'center',
   },
 });

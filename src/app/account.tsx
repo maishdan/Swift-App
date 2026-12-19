@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   StyleSheet,
   ScrollView,
@@ -10,7 +10,7 @@ import {
   Switch,
   Alert,
   Platform,
-  useColorScheme,
+  ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
@@ -24,9 +24,14 @@ import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { BottomTabInset, MaxContentWidth, Spacing, Colors } from '@/constants/theme';
 import { useAppTheme } from '@/theme/ThemeContext';
+import { useAuth } from '@/context/AuthContext';
+import { useToast } from '@/components/Toast';
+import { supabase } from '@/utils/supabase/client';
 
 export default function AccountScreen() {
   const { mode: themeMode, setMode: setThemeMode, isDark, colors } = useAppTheme();
+  const { user, profile, signOut, refreshProfile, enrollMFA, verifyMFA } = useAuth();
+  const { showToast } = useToast();
 
   // Dynamic Theme Colors
   const cardBg = isDark ? '#1f2937' : '#ffffff';
@@ -34,13 +39,15 @@ export default function AccountScreen() {
   const subBoxBg = isDark ? '#111827' : '#f8fafc';
 
   // --- Real User Profile State ---
-  const [name, setName] = useState('Alex Johnson');
-  const [username, setUsername] = useState('@alex_swift');
-  const [email, setEmail] = useState('alex.johnson@gmail.com');
-  const [phone, setPhone] = useState('+254 712 345 678');
+  const [name, setName] = useState(profile?.full_name || 'Alex Johnson');
+  const [username, setUsername] = useState(profile?.username || '@alex_swift');
+  const [email, setEmail] = useState(user?.email || 'alex.johnson@gmail.com');
+  const [phone, setPhone] = useState(profile?.phone || '+254 712 345 678');
   const [emergencyContact, setEmergencyContact] = useState('+254 701 460 110');
-  const [rating, setRating] = useState('⭐ 4.92');
-  const [profileImageUri, setProfileImageUri] = useState<string | null>(null);
+  const [rating] = useState('⭐ 4.92');
+  const [profileImageUri, setProfileImageUri] = useState<string | null>(profile?.avatar_url || null);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [avatarLoadError, setAvatarLoadError] = useState(false);
 
   // Edit Profile Form Draft State
   const [editName, setEditName] = useState(name);
@@ -48,25 +55,33 @@ export default function AccountScreen() {
   const [editEmail, setEditEmail] = useState(email);
   const [editPhone, setEditPhone] = useState(phone);
 
-  // --- Real Security & 2FA State ---
-  const [securityPin, setSecurityPin] = useState('1234');
-  const [newPin, setNewPin] = useState('');
-  const [biometricLogin, setBiometricLogin] = useState(false);
-  const [twoFactorEnabled, setTwoFactorEnabled] = useState(true);
-  const [authenticatorCode, setAuthenticatorCode] = useState('');
-  const [authenticatorSecret] = useState('SWIFT-2FA-8X9P-4K2M-991A');
-  const [backupCodes] = useState(['8492-1029', '4829-9102', '1092-3819', '9482-1928']);
-  const [appLock, setAppLock] = useState(false);
-
   // --- Wallet & Referral State ---
   const [walletBalance, setWalletBalance] = useState('1,500.00');
   const [referralCode] = useState('SWIFT-ALEX2026');
+  const [inboxMessages, setInboxMessages] = useState<any[]>([
+    { id: 'm1', title: 'Welcome to Swift Customer! 🎉', body: 'Enjoy seamless rides across Kenya.', is_read: false },
+    { id: 'm2', title: '30% Promo Applied', body: 'Use SWIFT30 for 30% off.', is_read: true },
+  ]);
+  const [topUpAmount, setTopUpAmount] = useState('500');
+
+  // --- Family State ---
   const [familyMembers, setFamilyMembers] = useState([
     { id: 'f-1', name: 'Sarah Johnson (Wife)', phone: '+254 722 111 222', mobility: 'Independent' },
     { id: 'f-2', name: 'David Johnson (Son)', phone: '+254 733 333 444', mobility: 'Child Seat' },
   ]);
   const [newFamName, setNewFamName] = useState('');
   const [newFamPhone, setNewFamPhone] = useState('');
+
+  // --- Security & 2FA State ---
+  const [securityPin, setSecurityPin] = useState(profile?.security_pin || '1234');
+  const [newPin, setNewPin] = useState('');
+  const [biometricLogin, setBiometricLogin] = useState(profile?.biometric_enabled || false);
+  const [twoFactorEnabled, setTwoFactorEnabled] = useState(false);
+  const [mfaFactorId, setMfaFactorId] = useState<string | null>(null);
+  const [mfaQrCode, setMfaQrCode] = useState<string | null>(null);
+  const [authenticatorCode, setAuthenticatorCode] = useState('');
+  const [backupCodes] = useState(['8492-1029', '4829-9102', '1092-3819', '9482-1928']);
+  const [appLock, setAppLock] = useState(false);
 
   // --- App Settings State ---
   const [pushNotif, setPushNotif] = useState(true);
@@ -89,8 +104,7 @@ export default function AccountScreen() {
   const [referralModalVisible, setReferralModalVisible] = useState(false);
   const [settingsModalVisible, setSettingsModalVisible] = useState(false);
   const [securityModalVisible, setSecurityModalVisible] = useState(false);
-
-  const [topUpAmount, setTopUpAmount] = useState('500');
+  const [signoutModalVisible, setSignoutModalVisible] = useState(false);
 
   // Support Contacts
   const SUPPORT_PHONE = '0701460110';
@@ -99,11 +113,220 @@ export default function AccountScreen() {
 
   const appVersion = Constants.expoConfig?.version || '1.0.0';
 
-  // --- Photo Upload Handler ---
+  // Sync profile on load
+  useEffect(() => {
+    async function loadRealProfile() {
+      if (!user) return;
+      const { data } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('id', user.id)
+        .single();
+
+      if (data) {
+        setName(data.full_name || user.user_metadata?.full_name || 'Customer');
+        setUsername(data.username || `@${user.email?.split('@')[0] || 'customer'}`);
+        setPhone(data.phone || user.user_metadata?.phone || '');
+        setEmail(user.email || '');
+        setProfileImageUri(data.avatar_url || null);
+        setSecurityPin(data.security_pin || '1234');
+        setBiometricLogin(data.biometric_enabled || false);
+        if (data.settings?.theme) {
+          setThemeMode(data.settings.theme);
+        }
+        setEditName(data.full_name || '');
+        setEditUsername(data.username || '');
+        setEditEmail(user.email || '');
+        setEditPhone(data.phone || '');
+      } else if (user) {
+        const newProfile = {
+          id: user.id,
+          full_name: user.user_metadata?.full_name || 'Customer',
+          username: `@${user.email?.split('@')[0] || 'customer'}`,
+          phone: user.user_metadata?.phone || '',
+          role: 'customer',
+        };
+        await supabase.from('profiles').upsert(newProfile);
+        setName(newProfile.full_name);
+        setUsername(newProfile.username);
+        setPhone(newProfile.phone);
+        setEmail(user.email || '');
+        setEditName(newProfile.full_name);
+        setEditUsername(newProfile.username);
+        setEditEmail(user.email || '');
+        setEditPhone(newProfile.phone);
+      }
+    }
+    loadRealProfile();
+  }, [user, profile]);
+
+  // Load Wallet and Inbox from Supabase
+  useEffect(() => {
+    async function fetchData() {
+      if (!user) return;
+      // Fetch Wallet
+      const { data: walletData } = await supabase
+        .from('wallets')
+        .select('balance')
+        .eq('customer_id', user.id)
+        .single();
+      if (walletData) {
+        setWalletBalance(Number(walletData.balance).toLocaleString('en-US', { minimumFractionDigits: 2 }));
+      } else {
+        await supabase.from('wallets').upsert({ customer_id: user.id, balance: 1500.00 });
+        setWalletBalance('1,500.00');
+      }
+
+      // Fetch Inbox
+      const { data: inboxData } = await supabase
+        .from('inbox_messages')
+        .select('*')
+        .eq('customer_id', user.id)
+        .order('created_at', { ascending: false });
+      if (inboxData && inboxData.length > 0) {
+        setInboxMessages(inboxData);
+      }
+    }
+    fetchData();
+  }, [user]);
+
+  useEffect(() => {
+    setAvatarLoadError(false);
+  }, [profileImageUri]);
+
+  // --- Real Photo Upload to Supabase Storage ('avatar' bucket) ---
+  const MAX_AVATAR_BYTES = 10 * 1024 * 1024;
+  const MIME_TO_EXT: Record<string, string> = {
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+    'image/gif': 'gif',
+    'image/heic': 'heic',
+    'image/heif': 'heif',
+    'image/avif': 'avif',
+  };
+  const EXT_TO_MIME: Record<string, string> = {
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    heic: 'image/heic',
+    heif: 'image/heif',
+    avif: 'image/avif',
+  };
+
+  type AvatarUploadInput = {
+    uri?: string;
+    file?: File;
+    base64?: string | null;
+    fileName?: string | null;
+    mimeType?: string | null;
+    fileSize?: number;
+  };
+
+  const base64ToArrayBuffer = (base64: string): ArrayBuffer => {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const cleaned = base64.replace(/[\r\n\s]/g, '');
+    let validLen = cleaned.length;
+    if (validLen === 0) return new ArrayBuffer(0);
+    if (cleaned[validLen - 1] === '=') validLen--;
+    if (cleaned[validLen - 1] === '=') validLen--;
+
+    const byteLength = Math.floor((validLen * 3) / 4);
+    const bytes = new Uint8Array(byteLength);
+    let p = 0;
+
+    for (let i = 0; i < validLen; i += 4) {
+      const a = chars.indexOf(cleaned[i]);
+      const b = chars.indexOf(cleaned[i + 1]);
+      const c = i + 2 < validLen ? chars.indexOf(cleaned[i + 2]) : 0;
+      const d = i + 3 < validLen ? chars.indexOf(cleaned[i + 3]) : 0;
+      if (a < 0 || b < 0 || (i + 2 < validLen && c < 0) || (i + 3 < validLen && d < 0)) {
+        throw new Error('Selected image data is corrupted.');
+      }
+
+      bytes[p++] = (a << 2) | (b >> 4);
+      if (p < byteLength) bytes[p++] = ((b & 15) << 4) | (c >> 2);
+      if (p < byteLength) bytes[p++] = ((c & 3) << 6) | d;
+    }
+
+    return bytes.buffer;
+  };
+
+  const resolveAvatarFileMeta = (input: AvatarUploadInput) => {
+    const normalizedMime = input.mimeType?.split(';')[0].trim().toLowerCase() || '';
+    let ext = normalizedMime ? MIME_TO_EXT[normalizedMime] : undefined;
+
+    if (!ext && input.fileName) {
+      const cleanName = input.fileName.split('?')[0].split('#')[0];
+      const candidate = cleanName.includes('.') ? cleanName.split('.').pop()?.toLowerCase() : undefined;
+      if (candidate && EXT_TO_MIME[candidate]) {
+        ext = candidate === 'jpeg' ? 'jpg' : candidate;
+      }
+    }
+
+    if (!ext && input.uri && !input.uri.startsWith('data:') && !input.uri.startsWith('blob:')) {
+      const cleanUri = input.uri.split('?')[0].split('#')[0];
+      const candidate = cleanUri.includes('.') ? cleanUri.split('.').pop()?.toLowerCase() : undefined;
+      if (candidate && EXT_TO_MIME[candidate]) {
+        ext = candidate === 'jpeg' ? 'jpg' : candidate;
+      }
+    }
+
+    if (!ext && input.uri?.startsWith('data:')) {
+      const match = input.uri.match(/^data:(image\/[a-z0-9.+-]+)[;,]/i);
+      const dataMime = match?.[1]?.toLowerCase();
+      if (dataMime && MIME_TO_EXT[dataMime]) {
+        ext = MIME_TO_EXT[dataMime];
+      }
+    }
+
+    const finalExt = ext || 'jpg';
+    const finalMime =
+      (normalizedMime && normalizedMime.startsWith('image/') ? normalizedMime : undefined) ||
+      EXT_TO_MIME[finalExt] ||
+      'image/jpeg';
+
+    return { ext: finalExt, contentType: finalMime };
+  };
+
   const handlePickPhoto = () => {
+    if (uploadingAvatar) return;
+
+    if (Platform.OS === 'web') {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = 'image/*';
+      input.onchange = async (e: Event) => {
+        const target = e.target as HTMLInputElement | null;
+        const file = target?.files?.[0];
+        if (!file) return;
+
+        if (file.type && !file.type.startsWith('image/')) {
+          showToast('error', 'Invalid File', 'Please select a valid image file.');
+          return;
+        }
+        if (file.size > MAX_AVATAR_BYTES) {
+          showToast('error', 'File Too Large 🚫', 'Maximum allowed avatar image size is 10MB.');
+          return;
+        }
+
+        await handleUploadAvatar({
+          file,
+          fileName: file.name,
+          mimeType: file.type,
+          fileSize: file.size,
+        });
+      };
+      input.click();
+      return;
+    }
+
     Alert.alert(
       'Profile Photo / Avatar',
-      'Select how you want to upload your profile photo:',
+      'Choose a new profile picture:',
       [
         {
           text: 'Take Photo (Camera)',
@@ -111,20 +334,29 @@ export default function AccountScreen() {
             try {
               const perm = await ImagePicker.requestCameraPermissionsAsync();
               if (!perm.granted) {
-                Alert.alert('Permission Denied', 'Camera access is required to take a photo.');
+                showToast('error', 'Permission Denied', 'Camera access is required.');
                 return;
               }
               const res = await ImagePicker.launchCameraAsync({
+                mediaTypes: ['images'],
                 allowsEditing: true,
                 aspect: [1, 1],
                 quality: 0.8,
+                base64: true,
               });
               if (!res.canceled && res.assets && res.assets.length > 0) {
-                setProfileImageUri(res.assets[0].uri);
-                Alert.alert('Success 📸', 'Profile photo updated successfully!');
+                const asset = res.assets[0];
+                await handleUploadAvatar({
+                  uri: asset.uri,
+                  fileName: asset.fileName,
+                  mimeType: asset.mimeType,
+                  fileSize: asset.fileSize,
+                  file: asset.file,
+                  base64: asset.base64,
+                });
               }
             } catch (err: any) {
-              Alert.alert('Camera Error', err?.message || 'Failed to open camera.');
+              showToast('error', 'Camera Error', err?.message || 'Failed to open camera.');
             }
           },
         },
@@ -134,26 +366,129 @@ export default function AccountScreen() {
             try {
               const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
               if (!perm.granted) {
-                Alert.alert('Permission Denied', 'Media library access is required.');
+                showToast('error', 'Permission Denied', 'Media library access is required.');
                 return;
               }
               const res = await ImagePicker.launchImageLibraryAsync({
+                mediaTypes: ['images'],
                 allowsEditing: true,
                 aspect: [1, 1],
                 quality: 0.8,
+                base64: true,
               });
               if (!res.canceled && res.assets && res.assets.length > 0) {
-                setProfileImageUri(res.assets[0].uri);
-                Alert.alert('Success 🖼️', 'Profile photo uploaded successfully!');
+                const asset = res.assets[0];
+                await handleUploadAvatar({
+                  uri: asset.uri,
+                  fileName: asset.fileName,
+                  mimeType: asset.mimeType,
+                  fileSize: asset.fileSize,
+                  file: asset.file,
+                  base64: asset.base64,
+                });
               }
             } catch (err: any) {
-              Alert.alert('Gallery Error', err?.message || 'Failed to open gallery.');
+              showToast('error', 'Gallery Error', err?.message || 'Failed to open gallery.');
             }
           },
         },
         { text: 'Cancel', style: 'cancel' },
       ]
     );
+  };
+
+  const handleUploadAvatar = async (input: AvatarUploadInput) => {
+    try {
+      if (!user) {
+        showToast('error', 'Sign In Required', 'Please sign in to upload a profile photo.');
+        return;
+      }
+      if (uploadingAvatar) return;
+
+      if (input.fileSize && input.fileSize > MAX_AVATAR_BYTES) {
+        showToast('error', 'File Too Large 🚫', 'Maximum allowed avatar image size is 10MB.');
+        return;
+      }
+
+      setUploadingAvatar(true);
+
+      const { ext, contentType } = resolveAvatarFileMeta(input);
+      let uploadBody: File | ArrayBuffer;
+
+      if (input.file) {
+        if (input.file.size === 0) {
+          throw new Error('Selected image file is empty.');
+        }
+        if (input.file.size > MAX_AVATAR_BYTES) {
+          showToast('error', 'File Too Large 🚫', 'Maximum allowed avatar image size is 10MB.');
+          return;
+        }
+        uploadBody = input.file;
+      } else if (input.base64) {
+        const arrayBuffer = base64ToArrayBuffer(input.base64);
+        if (arrayBuffer.byteLength === 0) {
+          throw new Error('Selected image file is empty.');
+        }
+        if (arrayBuffer.byteLength > MAX_AVATAR_BYTES) {
+          showToast('error', 'File Too Large 🚫', 'Maximum allowed avatar image size is 10MB.');
+          return;
+        }
+        uploadBody = arrayBuffer;
+      } else if (input.uri) {
+        const response = await fetch(input.uri);
+        // Local file:// and content:// fetches on React Native can report status 0 even when successful
+        if (!response.ok && response.status !== 0) {
+          throw new Error('Could not read the selected image.');
+        }
+        const arrayBuffer = await response.arrayBuffer();
+        if (arrayBuffer.byteLength === 0) {
+          throw new Error('Selected image file is empty.');
+        }
+        if (arrayBuffer.byteLength > MAX_AVATAR_BYTES) {
+          showToast('error', 'File Too Large 🚫', 'Maximum allowed avatar image size is 10MB.');
+          return;
+        }
+        uploadBody = arrayBuffer;
+      } else {
+        throw new Error('No image selected.');
+      }
+
+      const fileName = `${user.id}-${Date.now()}.${ext}`;
+
+      const { error: uploadError } = await supabase.storage
+        .from('avatar')
+        .upload(fileName, uploadBody, {
+          contentType,
+          cacheControl: '3600',
+          upsert: true,
+        });
+
+      if (uploadError) throw uploadError;
+
+      const { data: publicUrlData } = supabase.storage
+        .from('avatar')
+        .getPublicUrl(fileName);
+
+      const publicUrl = publicUrlData.publicUrl;
+
+      // Update profiles table
+      const { error: updateError } = await supabase
+        .from('profiles')
+        .update({ avatar_url: publicUrl })
+        .eq('id', user.id);
+
+      if (updateError) throw updateError;
+
+      setProfileImageUri(publicUrl);
+      setAvatarLoadError(false);
+      await refreshProfile();
+      showToast('success', 'Successful profile image upload');
+    } catch (err: any) {
+      console.error('Avatar upload failed:', err);
+      showToast('error', 'Upload Failed', err?.message || 'Could not upload avatar.');
+    } finally {
+      setUploadingAvatar(false);
+    }
   };
 
   // --- Real Biometrics Toggle Handler ---
@@ -165,66 +500,115 @@ export default function AccountScreen() {
 
         if (hasHardware && isEnrolled) {
           const auth = await LocalAuthentication.authenticateAsync({
-            promptMessage: 'Authenticate Fingerprint / Face ID for Swift KE',
+            promptMessage: 'Authenticate Fingerprint for Swift Customer',
             fallbackLabel: 'Use Security PIN',
           });
           if (auth.success) {
             setBiometricLogin(true);
-            Alert.alert('Biometrics Activated 🔓', 'Fingerprint / Face ID is enabled for instant login.');
+            if (user) {
+              await supabase.from('profiles').update({ biometric_enabled: true }).eq('id', user.id);
+            }
+            showToast('success', 'Fingerprint Activated 🔓', 'Biometric login saved to Supabase profile.');
           } else {
             setBiometricLogin(false);
           }
         } else {
           setBiometricLogin(true);
-          Alert.alert('Biometrics Enabled', 'Biometric login setting is activated on this device.');
+          if (user) {
+            await supabase.from('profiles').update({ biometric_enabled: true }).eq('id', user.id);
+          }
+          showToast('info', 'Fingerprint Enabled', 'Biometric setting activated.');
         }
       } catch (e) {
         setBiometricLogin(true);
       }
     } else {
       setBiometricLogin(false);
+      if (user) {
+        await supabase.from('profiles').update({ biometric_enabled: false }).eq('id', user.id);
+      }
     }
   };
 
-  // --- Save Profile Changes ---
-  const handleSaveProfile = () => {
+  // --- Save Profile Changes to Supabase ---
+  const handleSaveProfile = async () => {
     if (!editName.trim()) {
-      Alert.alert('Required', 'Name cannot be empty.');
+      showToast('error', 'Required', 'Name cannot be empty.');
       return;
     }
-    setName(editName.trim());
-    setUsername(editUsername.trim().startsWith('@') ? editUsername.trim() : `@${editUsername.trim()}`);
-    setEmail(editEmail.trim());
-    setPhone(editPhone.trim());
+    const updatedName = editName.trim();
+    const updatedUsername = editUsername.trim().startsWith('@') ? editUsername.trim() : `@${editUsername.trim()}`;
+    const updatedPhone = editPhone.trim();
+
+    setName(updatedName);
+    setUsername(updatedUsername);
+    setPhone(updatedPhone);
     setEditProfileModalVisible(false);
-    Alert.alert('Profile Saved ✅', 'Your user details and username have been updated.');
+
+    if (user) {
+      await supabase
+        .from('profiles')
+        .update({ full_name: updatedName, username: updatedUsername, phone: updatedPhone })
+        .eq('id', user.id);
+    }
+
+    refreshProfile();
+    showToast('success', 'Profile Saved ✅', 'User details updated in Supabase.');
   };
 
   // --- Change Security PIN ---
-  const handleChangeSecurityPin = () => {
-    if (!newPin || newPin.length < 4) {
-      Alert.alert('Invalid PIN', 'Please enter a 4-digit security PIN.');
+  const handleChangeSecurityPin = async () => {
+    if (!newPin || newPin.length !== 4) {
+      showToast('error', 'Invalid PIN', 'Please enter a 4-digit security PIN.');
       return;
     }
     setSecurityPin(newPin);
     setNewPin('');
-    Alert.alert('Security PIN Updated 🔒', 'Your new 4-digit security PIN has been saved.');
+
+    if (user) {
+      await supabase.from('profiles').update({ security_pin: newPin }).eq('id', user.id);
+    }
+
+    showToast('success', 'Security PIN Updated 🔒', 'New 4-digit PIN saved.');
   };
 
-  // --- Verify 2FA Code ---
-  const handleVerify2FA = () => {
-    if (authenticatorCode.length !== 6) {
-      Alert.alert('Invalid Code', 'Please enter a 6-digit code from your Authenticator App.');
+  // --- Authenticator App 2FA Enrollment (TOTP) ---
+  const handleEnroll2FA = async () => {
+    try {
+      const { data, error } = await enrollMFA();
+      if (error) {
+        showToast('error', '2FA Error', error.message);
+        return;
+      }
+      if (data) {
+        setMfaFactorId(data.id);
+        setMfaQrCode(data.totp?.qr_code || 'Secret: ' + data.totp?.secret);
+        setTwoFactorEnabled(true);
+        showToast('info', '2FA QR Generated', 'Scan with Google Authenticator or Authy.');
+      }
+    } catch (err: any) {
+      showToast('error', '2FA Failed', err?.message || 'Could not enroll 2FA.');
+    }
+  };
+
+  const handleVerify2FA = async () => {
+    if (!mfaFactorId || authenticatorCode.length !== 6) {
+      showToast('error', 'Invalid Code', 'Enter 6-digit authenticator code.');
       return;
     }
-    Alert.alert('2FA Verified ✅', 'Authenticator App connection confirmed successfully.');
-    setAuthenticatorCode('');
+    const { error } = await verifyMFA(mfaFactorId, authenticatorCode.trim());
+    if (error) {
+      showToast('error', 'Verification Failed', error.message);
+    } else {
+      showToast('success', '2FA Verified & Active ✅', 'Supabase session upgraded to AAL2.');
+      setAuthenticatorCode('');
+    }
   };
 
   // --- Add Family Member ---
   const handleAddFamilyMember = () => {
     if (!newFamName.trim() || !newFamPhone.trim()) {
-      Alert.alert('Missing Info', 'Please provide both name and phone number.');
+      showToast('error', 'Missing Info', 'Provide name and phone number.');
       return;
     }
     const newMember = {
@@ -236,56 +620,54 @@ export default function AccountScreen() {
     setFamilyMembers([...familyMembers, newMember]);
     setNewFamName('');
     setNewFamPhone('');
-    Alert.alert('Family Member Added 👨‍👩‍👧‍👦', `${newMember.name} has been added to your Family profile.`);
+    showToast('success', 'Family Member Added 👨‍👩‍👧‍👦', `${newMember.name} added to profile.`);
   };
 
-  const handleTopUpWallet = () => {
+  const handleTopUpWallet = async () => {
     const amt = parseFloat(topUpAmount) || 0;
     const current = parseFloat(walletBalance.replace(/,/g, '')) || 0;
-    const newBal = (current + amt).toLocaleString('en-US', { minimumFractionDigits: 2 });
-    setWalletBalance(newBal);
-    Alert.alert('M-Pesa Top-Up Successful 💰', `Ksh ${amt} added to your Swift Wallet balance.`);
+    const newBal = current + amt;
+    setWalletBalance(newBal.toLocaleString('en-US', { minimumFractionDigits: 2 }));
+
+    if (user) {
+      await supabase.from('wallets').upsert({ customer_id: user.id, balance: newBal });
+    }
+
+    showToast('success', 'M-Pesa Top-Up Successful 💰', `Ksh ${amt} added to wallet.`);
     setTopUpAmount('500');
   };
 
-  const handleSignOut = () => {
-    Alert.alert('Sign Out', 'Are you sure you want to sign out?', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Sign Out',
-        style: 'destructive',
-        onPress: () => {
-          Alert.alert('Signed Out', 'You have been successfully signed out.');
-          router.replace('/');
-        },
-      },
-    ]);
+  const confirmSignOut = async () => {
+    setSignoutModalVisible(false);
+    await signOut();
+    showToast('success', 'Signed out successfully');
+    router.replace('/(auth)/login' as any);
   };
 
   const handleOpenSystemSettings = () => {
     if (Platform.OS !== 'web') {
       Linking.openSettings();
     } else {
-      Alert.alert('System Settings', 'System settings deep link is available on iOS and Android devices.');
+      showToast('info', 'System Settings', 'Available on iOS and Android devices.');
     }
   };
 
   const handleClearCache = () => {
-    Alert.alert('Cache Cleared 🧹', 'Temporary app cache and offline data have been successfully cleared.');
+    showToast('success', 'Cache Cleared 🧹', 'Temporary app cache cleared.');
   };
 
   const handleDeleteAccount = () => {
     Alert.alert(
       'Delete Account',
-      'Are you sure you want to permanently delete your Swift KE account? This action cannot be undone.',
+      'Are you sure you want to permanently delete your Swift Customer account?',
       [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Delete',
           style: 'destructive',
           onPress: () => {
-            Alert.alert('Account Deleted', 'Your account has been closed.');
-            router.replace('/');
+            showToast('info', 'Account Deleted', 'Your account has been closed.');
+            router.replace('/(auth)/login' as any);
           },
         },
       ]
@@ -307,9 +689,22 @@ export default function AccountScreen() {
 
           {/* Profile Header Card with Real Photo Upload & Edit Button */}
           <Pressable style={[styles.profileCard, { backgroundColor: cardBg, borderColor: cardBorder }]} onPress={() => setEditProfileModalVisible(true)}>
-            <Pressable style={styles.avatarCircle} onPress={handlePickPhoto}>
-              {profileImageUri ? (
-                <Image source={{ uri: profileImageUri }} style={styles.avatarImage} />
+            <Pressable
+              style={styles.avatarCircle}
+              disabled={uploadingAvatar}
+              onPress={(e) => {
+                e?.stopPropagation?.();
+                handlePickPhoto();
+              }}
+            >
+              {uploadingAvatar ? (
+                <ActivityIndicator size="small" color="#2563eb" />
+              ) : profileImageUri && !avatarLoadError ? (
+                <Image
+                  source={{ uri: profileImageUri }}
+                  style={styles.avatarImage}
+                  onError={() => setAvatarLoadError(true)}
+                />
               ) : (
                 <Ionicons name="person" size={40} color="#2563eb" />
               )}
@@ -378,7 +773,7 @@ export default function AccountScreen() {
             </View>
             <View style={{ flex: 1 }}>
               <ThemedText type="defaultSemiBold">Inbox Messages & Notifications</ThemedText>
-              <ThemedText type="small" themeColor="textSecondary">Promos, ride receipts & system alerts</ThemedText>
+              <ThemedText type="small" themeColor="textSecondary">{inboxMessages.length} messages • Promos & receipts</ThemedText>
             </View>
             <Ionicons name="chevron-forward" size={18} color={colors.textSecondary} />
           </Pressable>
@@ -414,7 +809,7 @@ export default function AccountScreen() {
             </View>
             <View style={{ flex: 1 }}>
               <ThemedText type="defaultSemiBold">Refer Friends and Earn</ThemedText>
-              <ThemedText type="small" themeColor="textSecondary">Earn Ksh 200 for every friend who joins Swift KE</ThemedText>
+              <ThemedText type="small" themeColor="textSecondary">Earn Ksh 200 for every friend who joins Swift Customer</ThemedText>
             </View>
             <Ionicons name="chevron-forward" size={18} color={colors.textSecondary} />
           </Pressable>
@@ -446,12 +841,12 @@ export default function AccountScreen() {
           {/* 10. Version */}
           <View style={styles.versionContainer}>
             <ThemedText type="small" themeColor="textSecondary" style={{ textAlign: 'center' }}>
-              Version {appVersion} (1) • Build: 1.0.0 (1)
+              Swift Customer v{appVersion} (1) • Build: 1.0.0 (1)
             </ThemedText>
           </View>
 
           {/* 11. Sign Out Button */}
-          <Pressable style={styles.signOutButton} onPress={handleSignOut}>
+          <Pressable style={styles.signOutButton} onPress={() => setSignoutModalVisible(true)}>
             <ThemedText type="defaultSemiBold" style={{ color: '#fff', textAlign: 'center' }}>
               Sign Out
             </ThemedText>
@@ -463,6 +858,38 @@ export default function AccountScreen() {
           </ThemedText>
 
         </ScrollView>
+
+        {/* --- Sign Out Confirmation Modal --- */}
+        <Modal visible={signoutModalVisible} transparent={true} animationType="fade" onRequestClose={() => setSignoutModalVisible(false)}>
+          <View style={styles.modalOverlay}>
+            <View style={[styles.modalContent, { backgroundColor: cardBg, borderColor: cardBorder }]}>
+              <View style={styles.modalHeader}>
+                <ThemedText type="defaultSemiBold" style={{ fontSize: 18, color: '#dc2626' }}>Sign Out</ThemedText>
+                <Pressable onPress={() => setSignoutModalVisible(false)}>
+                  <Ionicons name="close" size={20} color={colors.text} />
+                </Pressable>
+              </View>
+
+              <ThemedText type="default" style={{ marginVertical: 10 }}>
+                Are you sure you want to sign out?
+              </ThemedText>
+
+              <View style={{ flexDirection: 'row', gap: 12, marginTop: 10 }}>
+                <Pressable
+                  style={[styles.actionBtnGreen, { flex: 1 }]}
+                  onPress={() => setSignoutModalVisible(false)}>
+                  <ThemedText type="defaultSemiBold" style={{ color: '#fff', textAlign: 'center' }}>No (Cancel)</ThemedText>
+                </Pressable>
+
+                <Pressable
+                  style={[styles.actionBtnRedModal, { flex: 1 }]}
+                  onPress={confirmSignOut}>
+                  <ThemedText type="defaultSemiBold" style={{ color: '#fff', textAlign: 'center' }}>Yes (Sign Out)</ThemedText>
+                </Pressable>
+              </View>
+            </View>
+          </View>
+        </Modal>
 
         {/* --- Edit User Profile & Photo Modal --- */}
         <Modal visible={editProfileModalVisible} transparent={true} animationType="slide" onRequestClose={() => setEditProfileModalVisible(false)}>
@@ -476,15 +903,27 @@ export default function AccountScreen() {
               </View>
 
               <ScrollView style={{ maxHeight: 380 }} showsVerticalScrollIndicator={false}>
-                <Pressable style={{ alignItems: 'center', marginVertical: 10 }} onPress={handlePickPhoto}>
+                <Pressable
+                  style={{ alignItems: 'center', marginVertical: 10 }}
+                  disabled={uploadingAvatar}
+                  onPress={handlePickPhoto}
+                >
                   <View style={styles.avatarCircle}>
-                    {profileImageUri ? (
-                      <Image source={{ uri: profileImageUri }} style={styles.avatarImage} />
+                    {uploadingAvatar ? (
+                      <ActivityIndicator size="small" color="#2563eb" />
+                    ) : profileImageUri && !avatarLoadError ? (
+                      <Image
+                        source={{ uri: profileImageUri }}
+                        style={styles.avatarImage}
+                        onError={() => setAvatarLoadError(true)}
+                      />
                     ) : (
                       <Ionicons name="person" size={40} color="#2563eb" />
                     )}
                   </View>
-                  <ThemedText type="smallBold" style={{ color: '#2563eb', marginTop: 4 }}>Upload Photo (Camera / Gallery)</ThemedText>
+                  <ThemedText type="smallBold" style={{ color: '#2563eb', marginTop: 4 }}>
+                    {uploadingAvatar ? 'Uploading profile picture...' : 'Tap to change profile picture'}
+                  </ThemedText>
                 </Pressable>
 
                 <View style={styles.formGroup}>
@@ -552,7 +991,13 @@ export default function AccountScreen() {
                       <Pressable
                         key={t}
                         style={[styles.settingChip, { backgroundColor: isDark ? '#374151' : '#ffffff', borderColor: cardBorder }, themeMode === t && styles.settingChipActive]}
-                        onPress={() => setThemeMode(t as any)}>
+                        onPress={async () => {
+                          setThemeMode(t as any);
+                          if (user) {
+                            await supabase.from('profiles').update({ settings: { theme: t } }).eq('id', user.id);
+                          }
+                          showToast('success', 'Theme Updated', `Theme set to ${t}.`);
+                        }}>
                         <ThemedText type="smallBold" style={{ color: themeMode === t ? '#fff' : colors.text, textTransform: 'capitalize' }}>
                           {t}
                         </ThemedText>
@@ -640,16 +1085,16 @@ export default function AccountScreen() {
 
                 {/* F. About */}
                 <View style={[styles.settingsGroup, { backgroundColor: subBoxBg, borderColor: cardBorder }]}>
-                  <ThemedText type="smallBold" style={styles.settingsGroupTitle}>About Swift KE</ThemedText>
+                  <ThemedText type="smallBold" style={styles.settingsGroupTitle}>About Swift Customer</ThemedText>
                   <View style={[styles.aboutRow, { backgroundColor: cardBg, borderColor: cardBorder }]}>
                     <ThemedText type="default">App Version</ThemedText>
                     <ThemedText type="small" themeColor="textSecondary">v{appVersion} (Build 1)</ThemedText>
                   </View>
-                  <Pressable style={[styles.permissionRow, { backgroundColor: cardBg, borderColor: cardBorder }]} onPress={() => Alert.alert('Updates', 'You are running the latest version of Swift KE.')}>
+                  <Pressable style={[styles.permissionRow, { backgroundColor: cardBg, borderColor: cardBorder }]} onPress={() => showToast('info', 'Updates', 'You are running the latest version.')}>
                     <ThemedText type="default">Check for Updates</ThemedText>
                     <Ionicons name="refresh-outline" size={16} color={colors.textSecondary} />
                   </Pressable>
-                  <Pressable style={[styles.permissionRow, { backgroundColor: cardBg, borderColor: cardBorder }]} onPress={() => Alert.alert('Rate Us', 'Thank you for rating Swift KE 5 Stars! ⭐⭐⭐⭐⭐')}>
+                  <Pressable style={[styles.permissionRow, { backgroundColor: cardBg, borderColor: cardBorder }]} onPress={() => showToast('success', 'Rate Us', 'Thank you for rating Swift Customer 5 Stars! ⭐⭐⭐⭐⭐')}>
                     <ThemedText type="default">Rate the App</ThemedText>
                     <Ionicons name="star-outline" size={16} color="#eab308" />
                   </Pressable>
@@ -738,7 +1183,7 @@ export default function AccountScreen() {
 
               <Pressable
                 style={styles.actionBtnRed}
-                onPress={() => Alert.alert('Share Trip Status', 'Your live trip link will be sent via SMS to your emergency contacts.')}>
+                onPress={() => showToast('success', 'Trip Status Shared', 'Live trip link sent via SMS to emergency contacts.')}>
                 <ThemedText type="defaultSemiBold" style={{ color: '#fff' }}>Share Live Trip Status</ThemedText>
               </Pressable>
             </View>
@@ -756,15 +1201,14 @@ export default function AccountScreen() {
                 </Pressable>
               </View>
 
-              <View style={[styles.msgItem, { backgroundColor: subBoxBg, borderColor: cardBorder }]}>
-                <ThemedText type="defaultSemiBold">30% Promo Applied! 🎉</ThemedText>
-                <ThemedText type="small" themeColor="textSecondary">Use SWIFT30 for 30% off your next ride in Nairobi.</ThemedText>
-              </View>
-
-              <View style={[styles.msgItem, { backgroundColor: subBoxBg, borderColor: cardBorder }]}>
-                <ThemedText type="defaultSemiBold">Receipt #9482</ThemedText>
-                <ThemedText type="small" themeColor="textSecondary">Your ride to Kisii CBD was completed successfully. Ksh 350.00</ThemedText>
-              </View>
+              <ScrollView style={{ maxHeight: 300 }} contentContainerStyle={{ gap: 8 }}>
+                {inboxMessages.map((msg) => (
+                  <View key={msg.id} style={[styles.msgItem, { backgroundColor: subBoxBg, borderColor: cardBorder }]}>
+                    <ThemedText type="defaultSemiBold">{msg.title}</ThemedText>
+                    <ThemedText type="small" themeColor="textSecondary">{msg.body}</ThemedText>
+                  </View>
+                ))}
+              </ScrollView>
             </View>
           </View>
         </Modal>
@@ -858,7 +1302,7 @@ export default function AccountScreen() {
 
               <Pressable
                 style={styles.actionBtnYellow}
-                onPress={() => Alert.alert('Referral Link Copied! 📋', 'Share code SWIFT-ALEX2026 to earn Ksh 200 per friend.')}>
+                onPress={() => showToast('success', 'Referral Code Copied! 📋', 'Share code SWIFT-ALEX2026 to earn Ksh 200.')}>
                 <ThemedText type="defaultSemiBold" style={{ color: '#fff' }}>Share Referral Code</ThemedText>
               </Pressable>
             </View>
@@ -909,20 +1353,25 @@ export default function AccountScreen() {
                   <Switch value={biometricLogin} onValueChange={handleToggleBiometrics} />
                 </View>
 
-                {/* 3. 2FA via Authenticator App */}
+                {/* 3. 2FA via Authenticator App (Supabase TOTP) */}
                 <View style={[styles.settingsGroup, { backgroundColor: subBoxBg, borderColor: cardBorder }]}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
                     <ThemedText type="smallBold">2FA via Authenticator App</ThemedText>
-                    <Switch value={twoFactorEnabled} onValueChange={setTwoFactorEnabled} />
+                    <Switch value={twoFactorEnabled} onValueChange={(val) => {
+                      setTwoFactorEnabled(val);
+                      if (val && !mfaFactorId) {
+                        handleEnroll2FA();
+                      }
+                    }} />
                   </View>
 
                   {twoFactorEnabled && (
                     <View style={{ gap: 8, marginTop: 6 }}>
                       <ThemedText type="small" themeColor="textSecondary">
-                        Scan or enter secret key in Google Authenticator / Authy:
+                        Scan QR or enter secret in Google Authenticator / Authy:
                       </ThemedText>
                       <View style={{ backgroundColor: cardBg, padding: 10, borderRadius: 10, borderWidth: 1, borderColor: cardBorder }}>
-                        <ThemedText type="smallBold" style={{ color: '#2563eb', textAlign: 'center' }}>{authenticatorSecret}</ThemedText>
+                        <ThemedText type="smallBold" style={{ color: '#2563eb', textAlign: 'center' }}>{mfaQrCode || 'Loading TOTP Secret...'}</ThemedText>
                       </View>
 
                       <ThemedText type="smallBold" style={{ marginTop: 4 }}>Enter 6-digit Authenticator Code:</ThemedText>
@@ -953,7 +1402,7 @@ export default function AccountScreen() {
                   )}
                 </View>
 
-                <Pressable style={[styles.contactItem, { backgroundColor: subBoxBg, borderColor: cardBorder }]} onPress={() => Alert.alert('Privacy Policy', 'Swift KE complies with Kenya Data Protection Act 2019. All user data is encrypted with TLS 1.3.')}>
+                <Pressable style={[styles.contactItem, { backgroundColor: subBoxBg, borderColor: cardBorder }]} onPress={() => Alert.alert('Privacy Policy', 'Swift Customer complies with Kenya Data Protection Act 2019. All user data is encrypted with TLS 1.3.')}>
                   <Ionicons name="document-text-outline" size={20} color="#2563eb" />
                   <ThemedText type="defaultSemiBold">Privacy Policy & Terms</ThemedText>
                 </Pressable>
@@ -1212,6 +1661,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     borderWidth: 1,
     borderColor: '#fca5a5',
+  },
+  actionBtnGreen: {
+    backgroundColor: '#16a34a',
+    paddingVertical: 12,
+    borderRadius: 20,
+    alignItems: 'center',
+  },
+  actionBtnRedModal: {
+    backgroundColor: '#dc2626',
+    paddingVertical: 12,
+    borderRadius: 20,
+    alignItems: 'center',
   },
   formGroup: {
     gap: 4,

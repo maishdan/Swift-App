@@ -1,22 +1,35 @@
-import React from 'react';
-import { Tabs } from 'expo-router';
+import React, { useEffect } from 'react';
+import { Tabs, Stack, useRouter, useSegments } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
-import { Ionicons } from '@expo/vector-icons';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useFonts } from 'expo-font';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
+import { View, ActivityIndicator } from 'react-native';
 
 import { AnimatedSplashOverlay } from '@/components/animated-icon';
 import { ThemeProvider as AppThemeProvider, useAppTheme } from '@/theme/ThemeContext';
+import { AuthProvider, useAuth } from '@/context/AuthContext';
+import { ToastProvider } from '@/components/Toast';
 
 SplashScreen.preventAutoHideAsync();
 
 export default function RootLayout() {
+  useFonts({
+    ...Ionicons.font,
+    ...MaterialCommunityIcons.font,
+  });
+
   return (
     <AppThemeProvider>
-      <SafeAreaProvider>
-        <AnimatedSplashOverlay />
-        <RootNavigator />
-      </SafeAreaProvider>
+      <AuthProvider>
+        <ToastProvider>
+          <SafeAreaProvider>
+            <AnimatedSplashOverlay />
+            <RootNavigator />
+          </SafeAreaProvider>
+        </ToastProvider>
+      </AuthProvider>
     </AppThemeProvider>
   );
 }
@@ -24,6 +37,42 @@ export default function RootLayout() {
 function RootNavigator() {
   const { colors, isDark } = useAppTheme();
   const insets = useSafeAreaInsets();
+  const { session, loading } = useAuth();
+  const segments = useSegments();
+  const router = useRouter();
+
+  useEffect(() => {
+    if (loading) return;
+
+    const inAuthGroup = segments[0] === '(auth)';
+
+    if (!session && !inAuthGroup) {
+      router.replace('/(auth)/login' as any);
+    } else if (session && inAuthGroup) {
+      router.replace('/' as any);
+    }
+  }, [session, loading]);
+
+  if (loading) {
+    return (
+      <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: colors.background }}>
+        <ActivityIndicator size="large" color={colors.primary} />
+      </View>
+    );
+  }
+
+  const inAuthGroup = segments[0] === '(auth)';
+
+  if (!session || inAuthGroup) {
+    return (
+      <>
+        <StatusBar style={isDark ? 'light' : 'dark'} />
+        <Stack screenOptions={{ headerShown: false }}>
+          <Stack.Screen name="(auth)" options={{ headerShown: false }} />
+        </Stack>
+      </>
+    );
+  }
 
   return (
     <>
@@ -100,6 +149,13 @@ function RootNavigator() {
           }}
         />
         <Tabs.Screen
+          name="(auth)"
+          options={{
+            href: null,
+            headerShown: false,
+          }}
+        />
+        <Tabs.Screen
           name="services"
           options={{
             href: null,
@@ -136,6 +192,27 @@ function RootNavigator() {
         />
         <Tabs.Screen
           name="send-items"
+          options={{
+            href: null,
+            headerShown: false,
+          }}
+        />
+        <Tabs.Screen
+          name="navigate"
+          options={{
+            href: null,
+            headerShown: false,
+          }}
+        />
+        <Tabs.Screen
+          name="payment"
+          options={{
+            href: null,
+            headerShown: false,
+          }}
+        />
+        <Tabs.Screen
+          name="live-tracking"
           options={{
             href: null,
             headerShown: false,

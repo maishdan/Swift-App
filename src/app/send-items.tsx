@@ -14,8 +14,8 @@ export default function SendItemsScreen() {
   const colors = useTheme();
   const scheme = useColorScheme();
 
-  const [pickupLocation, setPickupLocation] = useState('Kisii Town CBD, Kenya');
-  const [destinationLocation, setDestinationLocation] = useState('Milimani Estate, Kisii');
+  const [pickupLocation, setPickupLocation] = useState('Select pickup on map');
+  const [destinationLocation, setDestinationLocation] = useState('Select delivery destination on map');
 
   // Package Declaration (Compliance CA 2026)
   const [packageType, setPackageType] = useState('Documents');
