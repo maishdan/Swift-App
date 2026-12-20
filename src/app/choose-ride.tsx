@@ -528,17 +528,21 @@ export default function ChooseRideScreen() {
               <Marker
                 coordinate={{ latitude: routeEndpoints.start.latitude, longitude: routeEndpoints.start.longitude }}
                 title="Pickup"
-                description={pickup}
-                pinColor="#2563eb"
-              />
+                description={pickup}>
+                <View style={styles.pickupMarkerContainer}>
+                  <Ionicons name="navigate" size={16} color="#fff" />
+                </View>
+              </Marker>
             )}
             {routeEndpoints.end && (
               <Marker
                 coordinate={{ latitude: routeEndpoints.end.latitude, longitude: routeEndpoints.end.longitude }}
                 title="Destination"
-                description={destination}
-                pinColor="#dc2626"
-              />
+                description={destination}>
+                <View style={styles.destMarkerContainer}>
+                  <Ionicons name="flag" size={16} color="#fff" />
+                </View>
+              </Marker>
             )}
             {routeCoordinates.length >= 2 && (
               <>
@@ -632,7 +636,7 @@ export default function ChooseRideScreen() {
               }>
               <Ionicons name="navigate" size={16} color="#fff" />
               <ThemedText style={styles.startNavButtonText}>
-                Start Navigation
+                Start Trip
               </ThemedText>
             </Pressable>
           )}
@@ -1146,5 +1150,35 @@ const styles = StyleSheet.create({
     borderColor: '#b45309',
     justifyContent: 'center',
     alignItems: 'center',
+  },
+  pickupMarkerContainer: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: '#2563eb',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: '#fff',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 3,
+    elevation: 4,
+  },
+  destMarkerContainer: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: '#dc2626',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: '#fff',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 3,
+    elevation: 4,
   },
 });

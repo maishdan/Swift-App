@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   StyleSheet,
   View,
+  ScrollView,
   TextInput,
   Pressable,
   Dimensions,
@@ -9,7 +10,7 @@ import {
   Alert,
   ActivityIndicator,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import * as Location from 'expo-location';
@@ -23,10 +24,12 @@ import {
   Coord,
   PlacePrediction,
   SpeedBump,
+  NearbyPoi,
   searchPlaces,
   fetchPlaceDetails,
   computeRoadRoute,
   fetchSpeedBumpsAlongRoute,
+  fetchNearbyPoisAroundCoord,
   getRouteMidpoint,
   reverseGeocodeLabel,
   calculateFareAmount,
@@ -51,6 +54,7 @@ if (Platform.OS !== 'web') {
 const { width, height } = Dimensions.get('window');
 
 export default function MapPickerScreen() {
+  const insets = useSafeAreaInsets();
   // Global live GPS state (no hardcoded city default)
   const [currentLocation, setCurrentLocation] = useState<Coord | null>(null);
   const [pickup, setPickup] = useState<Coord | null>(null);
@@ -75,6 +79,29 @@ export default function MapPickerScreen() {
   const [searchingPlaces, setSearchingPlaces] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [selectingPlace, setSelectingPlace] = useState(false);
+  const [selectedPoiCategory, setSelectedPoiCategory] = useState<string | null>(null);
+  const [nearbyPois, setNearbyPois] = useState<NearbyPoi[]>([]);
+  const [loadingPois, setLoadingPois] = useState(false);
+
+  const handleFetchPois = async (catId: string) => {
+    if (selectedPoiCategory === catId) {
+      setSelectedPoiCategory(null);
+      setNearbyPois([]);
+      return;
+    }
+    setSelectedPoiCategory(catId);
+    setLoadingPois(true);
+    const center = pickup || currentLocation || { latitude: -1.286389, longitude: 36.817223 };
+    try {
+      const pois = await fetchNearbyPoisAroundCoord(center, 5000);
+      const filtered = pois.filter((p) => p.category === catId || (catId === 'hotel' && p.description.toLowerCase().includes('hotel')));
+      setNearbyPois(filtered.length > 0 ? filtered : pois);
+    } catch {
+      setNearbyPois([]);
+    } finally {
+      setLoadingPois(false);
+    }
+  };
 
   const [calendarModalVisible, setCalendarModalVisible] = useState(false);
 
@@ -83,6 +110,7 @@ export default function MapPickerScreen() {
   const hasCenteredRef = useRef(false);
   const pickupManuallyChangedRef = useRef(false);
   const routeRequestIdRef = useRef(0);
+  const destRequestIdRef = useRef(0);
 
   const animateToCoord = useCallback((coord: Coord, delta = 0.008, duration = 700) => {
     if (Platform.OS === 'web' || !mapRef.current) return;
@@ -309,10 +337,19 @@ export default function MapPickerScreen() {
 
   // Shared handler for native & web map taps -> reverse geocode + real road route
   const selectDestinationCoord = useCallback(
-    async (coord: Coord) => {
-      const dest: Coord = { latitude: coord.latitude, longitude: coord.longitude };
+    async (coord: Coord, preferredLabel?: string) => {
+      const destReqId = ++destRequestIdRef.current;
+      const dest: Coord = {
+        latitude: coord.latitude,
+        longitude: coord.longitude,
+        label: preferredLabel,
+      };
       setDestinationCoord(dest);
-      setAddressName('Resolving address...');
+      setPredictions([]);
+      setSearchError(null);
+      setRouteCoords([]);
+      setSpeedBumps([]);
+      setAddressName(preferredLabel || 'Resolving address...');
       setRouteError(null);
 
       const origin = pickup || currentLocation;
@@ -323,21 +360,38 @@ export default function MapPickerScreen() {
       }
 
       const label = await reverseGeocodeLabel(dest);
+      if (destReqId !== destRequestIdRef.current) return;
+
+      const resolvedLabel =
+        preferredLabel && label.startsWith('Pinned (')
+          ? preferredLabel
+          : preferredLabel && !label.toLowerCase().includes(preferredLabel.toLowerCase())
+            ? `${preferredLabel}, ${label}`
+            : label;
+
       setDestinationCoord((prev) =>
         prev && prev.latitude === dest.latitude && prev.longitude === dest.longitude
-          ? { ...prev, label }
+          ? { ...prev, label: resolvedLabel }
           : prev
       );
-      setAddressName(label);
+      setAddressName(resolvedLabel);
     },
     [pickup, currentLocation, updateRoadRoute]
   );
 
-  // Native MapView tap handler
+  // Native MapView tap handler (blank map area)
   const handleMapPress = (e: any) => {
     const coord = e.nativeEvent?.coordinate;
     if (!coord) return;
     selectDestinationCoord({ latitude: coord.latitude, longitude: coord.longitude });
+  };
+
+  // Native MapView POI tap handler (shops, landmarks, schools, buildings)
+  const handlePoiClick = (e: any) => {
+    const coord = e.nativeEvent?.coordinate;
+    if (!coord) return;
+    const poiName = typeof e.nativeEvent?.name === 'string' ? e.nativeEvent.name.replace(/\n/g, ' ').trim() : undefined;
+    selectDestinationCoord({ latitude: coord.latitude, longitude: coord.longitude }, poiName);
   };
 
   // User picks a real place from Places API (New) -> Place Details -> real road route
@@ -386,6 +440,7 @@ export default function MapPickerScreen() {
 
   const handleClearDestination = () => {
     routeRequestIdRef.current++;
+    destRequestIdRef.current++;
     setDestinationCoord(null);
     setRouteCoords([]);
     setSpeedBumps([]);
@@ -505,26 +560,55 @@ export default function MapPickerScreen() {
               setRegionDelta(reg.latitudeDelta);
             }
           }}
-          onPress={handleMapPress}>
+          onPress={handleMapPress}
+          onPoiClick={handlePoiClick}>
           {pickup && (
             <Marker
               coordinate={{ latitude: pickup.latitude, longitude: pickup.longitude }}
               title="Pickup"
-              description={pickup.label || 'Current Location'}
-              pinColor="#2563eb"
-            />
+              description={pickup.label || 'Current Location'}>
+              <View style={styles.pickupMarkerContainer}>
+                <Ionicons name="navigate" size={16} color="#fff" />
+              </View>
+            </Marker>
           )}
 
           {destinationCoord && (
             <Marker
               coordinate={{ latitude: destinationCoord.latitude, longitude: destinationCoord.longitude }}
               title="Destination"
-              description={addressName}>
-              <View style={styles.markerContainer}>
-                <Ionicons name="location" size={34} color="#dc2626" />
+              description={addressName}
+              draggable={true}
+              onDragEnd={(e: any) => {
+                const coord = e.nativeEvent?.coordinate;
+                if (coord) {
+                  selectDestinationCoord({ latitude: coord.latitude, longitude: coord.longitude });
+                }
+              }}>
+              <View style={styles.destMarkerContainer}>
+                <Ionicons name="flag" size={16} color="#fff" />
               </View>
             </Marker>
           )}
+
+          {nearbyPois.map((poi) => (
+            <Marker
+              key={poi.id}
+              coordinate={{ latitude: poi.latitude, longitude: poi.longitude }}
+              title={poi.name}
+              description={poi.description}
+              onPress={() => {
+                selectDestinationCoord({ latitude: poi.latitude, longitude: poi.longitude }, poi.name);
+              }}>
+              <View style={[styles.poiBadge, { backgroundColor: poi.color || '#2563eb' }]}>
+                <MaterialCommunityIcons
+                  name={(poi.icon as any) || 'map-marker'}
+                  size={14}
+                  color="#fff"
+                />
+              </View>
+            </Marker>
+          ))}
 
           {routeCoords.length >= 2 && (
             <>
@@ -535,6 +619,7 @@ export default function MapPickerScreen() {
                 lineCap="round"
                 lineJoin="round"
                 geodesic={true}
+                zIndex={1}
               />
               <Polyline
                 coordinates={routeCoords}
@@ -543,6 +628,7 @@ export default function MapPickerScreen() {
                 lineCap="round"
                 lineJoin="round"
                 geodesic={true}
+                zIndex={2}
               />
               {getRouteMidpoint(routeCoords) && !loadingRoute && durationMin !== '--' && (
                 <Marker
@@ -654,6 +740,29 @@ export default function MapPickerScreen() {
             )}
           </View>
         )}
+
+        {/* POI Category Suggestion Chips */}
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.poiChipsScroll}>
+          {[
+            { id: 'airport', label: 'Airports ✈️', icon: 'airplane', color: '#0284c7' },
+            { id: 'hospital', label: 'Hospitals 🏥', icon: 'hospital-box', color: '#dc2626' },
+            { id: 'hotel', label: 'Hotels 🏨', icon: 'bed', color: '#7c3aed' },
+            { id: 'restaurant', label: 'Restaurants 🍽️', icon: 'silverware-fork-knife', color: '#ea580c' },
+            { id: 'school', label: 'Schools 🏫', icon: 'school', color: '#16a34a' },
+            { id: 'club', label: 'Clubs 🍸', icon: 'glass-cocktail', color: '#db2777' },
+            { id: 'restroom', label: 'Restrooms 🚻', icon: 'restroom', color: '#2563eb' },
+          ].map((cat) => (
+            <Pressable
+              key={cat.id}
+              style={[styles.poiChip, selectedPoiCategory === cat.id && styles.poiChipActive]}
+              onPress={() => handleFetchPois(cat.id)}>
+              <MaterialCommunityIcons name={cat.icon as any} size={14} color={selectedPoiCategory === cat.id ? '#fff' : cat.color} />
+              <ThemedText type="smallBold" style={{ color: selectedPoiCategory === cat.id ? '#fff' : '#111827' }}>
+                {cat.label}
+              </ThemedText>
+            </Pressable>
+          ))}
+        </ScrollView>
       </SafeAreaView>
 
       {/* Recentre GPS Button */}
@@ -664,7 +773,7 @@ export default function MapPickerScreen() {
       )}
 
       {/* Bottom Card */}
-      <View style={styles.bottomCard}>
+      <View style={[styles.bottomCard, { paddingBottom: Math.max(24, insets.bottom + 12) }]}>
         <View style={styles.dragHandle} />
 
         <View style={styles.cardHeader}>
@@ -691,12 +800,12 @@ export default function MapPickerScreen() {
           )}
 
           {routeError && (
-            <ThemedText type="small" style={{ color: '#dc2626', marginTop: 4 }}>
+            <ThemedText type="small" style={{ color: '#dc2626', marginTop: 4 }} numberOfLines={2}>
               {routeError}
             </ThemedText>
           )}
 
-          {destinationCoord && !loadingRoute && (
+          {destinationCoord && !loadingRoute && !routeError && routeCoords.length >= 2 && (
             <View style={styles.badgesRow}>
               <View style={styles.badgeInfo}>
                 <Ionicons name="navigate-outline" size={14} color="#2563eb" />
@@ -943,6 +1052,36 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  pickupMarkerContainer: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: '#2563eb',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: '#fff',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 3,
+    elevation: 4,
+  },
+  destMarkerContainer: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: '#dc2626',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: '#fff',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 3,
+    elevation: 4,
+  },
   navigateBtnMap: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -952,6 +1091,45 @@ const styles = StyleSheet.create({
     borderRadius: 28,
     gap: 6,
     marginTop: 6,
+  },
+  poiChipsScroll: {
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    gap: 8,
+  },
+  poiChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#fff',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 20,
+    gap: 6,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.1,
+    shadowRadius: 2,
+    elevation: 2,
+  },
+  poiChipActive: {
+    backgroundColor: '#2563eb',
+    borderColor: '#2563eb',
+  },
+  poiBadge: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderWidth: 2,
+    borderColor: '#fff',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 2,
+    elevation: 4,
   },
   routeEtaBubble: {
     backgroundColor: '#064e3b',

@@ -482,18 +482,22 @@ export default function LiveTrackingScreen() {
             <Marker
               coordinate={{ latitude: ride.pickup_lat!, longitude: ride.pickup_lng! }}
               title="Pickup"
-              description={ride.pickup_address || 'Pickup'}
-              pinColor="#2563eb"
-            />
+              description={ride.pickup_address || 'Pickup'}>
+              <View style={styles.pickupMarkerContainer}>
+                <Ionicons name="navigate" size={16} color="#fff" />
+              </View>
+            </Marker>
           )}
 
           {isValidCoord(ride.dropoff_lat, ride.dropoff_lng) && (
             <Marker
               coordinate={{ latitude: ride.dropoff_lat!, longitude: ride.dropoff_lng! }}
               title="Destination"
-              description={ride.destination_address || 'Destination'}
-              pinColor="#dc2626"
-            />
+              description={ride.destination_address || 'Destination'}>
+              <View style={styles.destMarkerContainer}>
+                <Ionicons name="flag" size={16} color="#fff" />
+              </View>
+            </Marker>
           )}
 
           {driverPos && (
@@ -1101,5 +1105,35 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontWeight: '700',
     fontSize: 15,
+  },
+  pickupMarkerContainer: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: '#2563eb',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: '#fff',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 3,
+    elevation: 4,
+  },
+  destMarkerContainer: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: '#dc2626',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: '#fff',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 3,
+    elevation: 4,
   },
 });

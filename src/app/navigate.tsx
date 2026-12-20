@@ -9,22 +9,35 @@ import {
   Modal,
   Dimensions,
   Keyboard,
+  Animated,
+  Alert,
+  Image,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { router, useLocalSearchParams } from 'expo-router';
 import * as Location from 'expo-location';
+import * as Speech from 'expo-speech';
 
 import { ThemedText } from '@/components/themed-text';
 import { Spacing } from '@/constants/theme';
+import { supabase } from '@/utils/supabase/client';
+import { useAuth } from '@/context/AuthContext';
 import {
   Coord,
   TravelMode,
   NavigationStep,
   SpeedBump,
+  SpeedLimitSegment,
+  RoadSign,
+  NearbyPoi,
   RoadHazard,
   computeRoadRoute,
   fetchSpeedBumpsAlongRoute,
+  fetchRoadSignsAlongRoute,
+  fetchSpeedLimitsAlongRoute,
+  fetchNearbyPoisAroundCoord,
+  getSpeedLimitAtPosition,
   detectRouteHazards,
   haversineDistanceMeters,
   distanceToPolylineMeters,
@@ -54,10 +67,14 @@ if (Platform.OS !== 'web') {
 }
 
 const { width, height } = Dimensions.get('window');
+const TRAFFIC_OFFICER_ICON = require('@/assets/images/traffic-officer.png');
 
 export default function NavigateScreen() {
   const params = useLocalSearchParams();
+  const { user } = useAuth();
+  const insets = useSafeAreaInsets();
 
+  const rideId = typeof params.rideId === 'string' ? params.rideId : '';
   const pickupLabel = (params.pickup as string) || 'Start Location';
   const destinationLabel = (params.destination as string) || 'Destination';
   const initialMode: TravelMode =
@@ -86,8 +103,14 @@ export default function NavigateScreen() {
   const [loadingRoute, setLoadingRoute] = useState(true);
   const [routeError, setRouteError] = useState<string | null>(null);
   const [speedBumps, setSpeedBumps] = useState<SpeedBump[]>([]);
+  const [speedLimitSegments, setSpeedLimitSegments] = useState<SpeedLimitSegment[]>([]);
+  const [roadSigns, setRoadSigns] = useState<RoadSign[]>([]);
+  const [nearbyPois, setNearbyPois] = useState<NearbyPoi[]>([]);
+  const [dbHazards, setDbHazards] = useState<RoadHazard[]>([]);
   const [hazards, setHazards] = useState<RoadHazard[]>([]);
   const [showTypingWarning, setShowTypingWarning] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [reportingPolice, setReportingPolice] = useState(false);
 
   // Live GPS tracking state
   const [userPos, setUserPos] = useState<Coord | null>(initialOrigin);
@@ -97,6 +120,7 @@ export default function NavigateScreen() {
   const [distanceToNextTurn, setDistanceToNextTurn] = useState<number>(0);
   const [followingCamera, setFollowingCamera] = useState(true);
   const [arrived, setArrived] = useState(false);
+  const [rerouting, setRerouting] = useState(false);
 
   // Zoom state (show speed bumps cleanly when zoomed in)
   const [regionDelta, setRegionDelta] = useState(0.015);
@@ -108,19 +132,118 @@ export default function NavigateScreen() {
   const mapRef = useRef<any>(null);
   const routeRequestIdRef = useRef(0);
   const lastRerouteMsRef = useRef(0);
+  const offRouteCountRef = useRef(0);
   const userDraggingRef = useRef(false);
-  const hasFittedInitialRef = useRef(false);
+  const hasZoomedInitialRef = useRef(false);
   const arrivalCountRef = useRef(0);
   const lastClosestIdxRef = useRef(0);
   const spokenBumpRef = useRef<string | null>(null);
+  const spokenSignRef = useRef<string | null>(null);
+  const spokenPoliceRef = useRef<string | null>(null);
+  const spokenStepRef = useRef<number>(-1);
+  const lastOverspeedSpokenMsRef = useRef<number>(0);
+  const lastPoiFetchPosRef = useRef<Coord | null>(null);
+  const mutedRef = useRef(false);
+  const typingWarningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hazardTileAnim = useRef(new Animated.Value(0)).current;
+  const typingTileAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => { mutedRef.current = muted; }, [muted]);
+
+  const speakAlert = useCallback((text: string) => {
+    if (mutedRef.current || !text.trim()) return;
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+          const utterance = new SpeechSynthesisUtterance(text);
+          utterance.lang = 'en-GB';
+          utterance.pitch = 1.1;
+          utterance.rate = 0.95;
+          window.speechSynthesis.speak(utterance);
+        } catch {
+          // Ignore web speech errors
+        }
+      }
+      return;
+    }
+
+    try {
+      Speech.stop();
+      Speech.speak(text, {
+        language: 'en-GB',
+        pitch: 1.1,
+        rate: 0.95,
+      });
+    } catch {
+      // Ignore native speech errors
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (Platform.OS !== 'web') {
+        Speech.stop().catch?.(() => {});
+      }
+    };
+  }, []);
+
+  // Refs for stable single-subscription GPS watcher
+  const stepsRef = useRef<NavigationStep[]>([]);
+  const activeStepIndexRef = useRef(0);
+  const followingCameraRef = useRef(true);
+  const arrivedRef = useRef(false);
+  const routeCoordsRef = useRef<Coord[]>([]);
+  const travelModeRef = useRef<TravelMode>(initialMode);
+  const userHeadingRef = useRef(0);
+  const speedKmhRef = useRef(0);
+
+  useEffect(() => { stepsRef.current = steps; }, [steps]);
+  useEffect(() => { activeStepIndexRef.current = activeStepIndex; }, [activeStepIndex]);
+  useEffect(() => { followingCameraRef.current = followingCamera; }, [followingCamera]);
+  useEffect(() => { arrivedRef.current = arrived; }, [arrived]);
+  useEffect(() => { routeCoordsRef.current = routeCoords; }, [routeCoords]);
+  useEffect(() => { travelModeRef.current = travelMode; }, [travelMode]);
+  useEffect(() => { userHeadingRef.current = userHeading; }, [userHeading]);
+  useEffect(() => { speedKmhRef.current = speedKmh; }, [speedKmh]);
+
+  const zoomToLivePosition = useCallback(
+    (center: Coord, headingDeg: number, kmh: number, duration = 650, forceStreetZoom = false) => {
+      if (Platform.OS === 'web' || !mapRef.current) return;
+      const dynamicZoom = forceStreetZoom
+        ? 19
+        : kmh > 60
+          ? 16.2
+          : kmh > 30
+            ? 17.5
+            : 18.6;
+      const pitch = forceStreetZoom ? 50 : 45;
+      try {
+        mapRef.current.animateCamera(
+          {
+            center,
+            heading: headingDeg,
+            pitch,
+            zoom: dynamicZoom,
+          },
+          { duration }
+        );
+      } catch {
+        // Ignore if camera API isn't ready yet
+      }
+    },
+    []
+  );
 
   const loadRoute = useCallback(
     async (originCoord: Coord, destCoord: Coord, mode: TravelMode, isReroute = false) => {
       const requestId = ++routeRequestIdRef.current;
-      if (!isReroute) setLoadingRoute(true);
+      if (isReroute) setRerouting(true);
+      else setLoadingRoute(true);
       setRouteError(null);
       lastClosestIdxRef.current = 0;
       arrivalCountRef.current = 0;
+      offRouteCountRef.current = 0;
 
       try {
         const result = await computeRoadRoute(originCoord, destCoord, mode);
@@ -140,32 +263,55 @@ export default function NavigateScreen() {
         const detectedHazards = detectRouteHazards(result.coordinates, result.steps);
         setHazards(detectedHazards);
 
-        // Fetch real mapped speed bumps from OpenStreetMap along this route
+        // Fetch real mapped speed bumps, road signs, speed limits & POIs from OpenStreetMap
         fetchSpeedBumpsAlongRoute(result.coordinates).then((bumps) => {
           if (requestId === routeRequestIdRef.current) {
             setSpeedBumps(bumps);
           }
         });
 
-        // On initial load, briefly frame the full route so the user sees the road path clearly
+        fetchRoadSignsAlongRoute(result.coordinates).then((signs) => {
+          if (requestId === routeRequestIdRef.current) {
+            setRoadSigns(signs);
+          }
+        });
+
+        fetchSpeedLimitsAlongRoute(result.coordinates).then((segments) => {
+          if (requestId === routeRequestIdRef.current) {
+            setSpeedLimitSegments(segments);
+          }
+        });
+
+        const poiCenter = result.coordinates[0] || originCoord;
+        lastPoiFetchPosRef.current = poiCenter;
+        fetchNearbyPoisAroundCoord(poiCenter, 2000).then((pois) => {
+          if (requestId === routeRequestIdRef.current) {
+            setNearbyPois(pois);
+          }
+        });
+
+        // Start Trip: zoom completely into the exact starting point of the path
         if (
           !isReroute &&
-          !hasFittedInitialRef.current &&
           Platform.OS !== 'web' &&
           mapRef.current &&
           result.coordinates.length >= 2
         ) {
-          hasFittedInitialRef.current = true;
+          hasZoomedInitialRef.current = true;
+          const startPoint = result.coordinates[0];
+          const lookAhead = result.coordinates[Math.min(3, result.coordinates.length - 1)];
+          const initialBearing = computeBearingDegrees(startPoint, lookAhead);
+          setUserPos((prev) => prev || startPoint);
+          setUserHeading(initialBearing);
+          setFollowingCamera(true);
           setTimeout(() => {
-            try {
-              mapRef.current?.fitToCoordinates(result.coordinates, {
-                edgePadding: { top: 170, right: 50, bottom: 180, left: 50 },
-                animated: true,
-              });
-            } catch {
-              // Ignore if map isn't ready
-            }
-          }, 350);
+            zoomToLivePosition(startPoint, initialBearing, speedKmhRef.current, 800, true);
+          }, 220);
+
+          if (result.steps[0]?.instruction) {
+            spokenStepRef.current = 0;
+            speakAlert(`Starting trip. ${result.steps[0].instruction}`);
+          }
         }
       } catch (err: any) {
         if (requestId !== routeRequestIdRef.current) return;
@@ -173,11 +319,79 @@ export default function NavigateScreen() {
       } finally {
         if (requestId === routeRequestIdRef.current) {
           setLoadingRoute(false);
+          setRerouting(false);
         }
       }
     },
-    []
+    [zoomToLivePosition, speakAlert]
   );
+
+  // Load crowdsourced active hazards & traffic officers from Supabase road_hazards (if migrated)
+  useEffect(() => {
+    let active = true;
+
+    const mapRow = (row: any): RoadHazard | null => {
+      if (typeof row?.lat !== 'number' || typeof row?.lng !== 'number') return null;
+      const type = String(row.type || 'hazard');
+      const isPolice = type === 'police';
+      const isLimit = type === 'speed_limit';
+      return {
+        id: `db-${row.id}`,
+        latitude: row.lat,
+        longitude: row.lng,
+        type: (isPolice || isLimit || type === 'construction' || type === 'stop' ? type : 'speed_bump') as RoadHazard['type'],
+        title: isPolice
+          ? 'Traffic Officers Ahead'
+          : isLimit && row.value
+            ? `Speed Limit: ${row.value} km/h`
+            : type === 'construction'
+              ? 'Road Construction'
+              : 'Road Hazard',
+        description: row.description || (isPolice ? 'Reported traffic checkpoint ahead.' : 'Drive carefully.'),
+        icon: isPolice ? 'shield-account' : isLimit ? 'speedometer' : type === 'construction' ? 'cone' : 'alert',
+        severity: isPolice ? 'danger' : isLimit ? 'info' : 'warning',
+        speedLimitKmh: isLimit && typeof row.value === 'number' ? row.value : undefined,
+      };
+    };
+
+    const loadDbHazards = async () => {
+      try {
+        const nowIso = new Date().toISOString();
+        const { data, error } = await supabase
+          .from('road_hazards')
+          .select('id, lat, lng, type, value, description, expires_at')
+          .or(`expires_at.is.null,expires_at.gt.${nowIso}`)
+          .limit(100);
+        if (!active || error || !Array.isArray(data)) return;
+        const mapped = data.map(mapRow).filter((x): x is RoadHazard => x !== null);
+        setDbHazards(mapped);
+      } catch {
+        // Silently ignore if road_hazards migration hasn't been executed yet
+      }
+    };
+
+    loadDbHazards();
+
+    const channel = supabase
+      .channel('nav-road-hazards')
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'road_hazards' },
+        (payload) => {
+          if (!active) return;
+          const mapped = mapRow(payload.new);
+          if (mapped) {
+            setDbHazards((prev) => [mapped, ...prev.filter((h) => h.id !== mapped.id)]);
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      active = false;
+      supabase.removeChannel(channel);
+    };
+  }, []);
 
   // Initial route calculation
   useEffect(() => {
@@ -211,16 +425,16 @@ export default function NavigateScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [travelMode]);
 
-  // Compute vanishing route polyline (trims passed points behind userPos)
+  // Compute vanishing route polyline (trims passed points behind userPos with 20m jitter tolerance)
   useEffect(() => {
     if (!userPos || routeCoords.length < 2) {
       setVisibleRouteCoords(routeCoords);
       return;
     }
 
-    // Search window around lastClosestIdxRef for performance
-    const searchStart = Math.max(0, lastClosestIdxRef.current - 5);
-    const searchEnd = Math.min(routeCoords.length - 1, lastClosestIdxRef.current + 40);
+    // Search forward window around lastClosestIdxRef so GPS jitter doesn't jump the line backwards
+    const searchStart = Math.max(0, lastClosestIdxRef.current);
+    const searchEnd = Math.min(routeCoords.length - 1, lastClosestIdxRef.current + 45);
 
     let minDistance = Infinity;
     let bestIdx = lastClosestIdxRef.current;
@@ -233,7 +447,7 @@ export default function NavigateScreen() {
       }
     }
 
-    // Full scan fallback if position jumped outside window
+    // Full scan fallback if position jumped outside window (e.g., after reroute)
     if (minDistance > 150) {
       for (let i = 0; i < routeCoords.length; i++) {
         const dist = haversineDistanceMeters(userPos, routeCoords[i]);
@@ -244,12 +458,15 @@ export default function NavigateScreen() {
       }
     }
 
-    lastClosestIdxRef.current = bestIdx;
-    const trimmed = [userPos, ...routeCoords.slice(bestIdx + 1)];
+    // Only advance index when within 20m tolerance (or after a large jump)
+    if (minDistance <= 20 || minDistance > 150 || bestIdx > lastClosestIdxRef.current) {
+      lastClosestIdxRef.current = bestIdx;
+    }
+    const trimmed = [userPos, ...routeCoords.slice(lastClosestIdxRef.current + 1)];
     setVisibleRouteCoords(trimmed.length >= 2 ? trimmed : routeCoords);
   }, [userPos, routeCoords]);
 
-  // Live GPS tracking while traveling
+  // Single continuous live GPS watcher (uses refs so it never re-subscribes per step/fix)
   useEffect(() => {
     if (Platform.OS === 'web' || !destination) return;
     let mounted = true;
@@ -280,18 +497,18 @@ export default function NavigateScreen() {
 
             // Use real GPS heading when moving, else point along the upcoming route step
             const rawHeading = loc.coords.heading;
-            let resolvedHeading: number | null =
-              typeof rawHeading === 'number' && rawHeading >= 0 ? rawHeading : null;
+            let resolvedHeading: number =
+              typeof rawHeading === 'number' && rawHeading >= 0
+                ? rawHeading
+                : userHeadingRef.current;
 
-            if (resolvedHeading === null) {
-              const target = steps[activeStepIndex]?.endLocation || destination;
+            if (typeof rawHeading !== 'number' || rawHeading < 0) {
+              const target = stepsRef.current[activeStepIndexRef.current]?.endLocation || destination;
               if (target) {
                 resolvedHeading = computeBearingDegrees(liveCoord, target);
               }
             }
-            if (resolvedHeading !== null) {
-              setUserHeading(resolvedHeading);
-            }
+            setUserHeading(resolvedHeading);
 
             // Robust multi-fix arrival check (requires 3 consecutive close + slow fixes)
             const distToDest = haversineDistanceMeters(liveCoord, destination);
@@ -321,22 +538,27 @@ export default function NavigateScreen() {
               arrivalCountRef.current = 0;
             }
 
-            // Smooth 3D follow camera with speed-based dynamic zoom
-            if (followingCamera && !userDraggingRef.current && mapRef.current && !arrived) {
-              const dynamicZoom = kmh > 60 ? 15.5 : kmh > 30 ? 16.5 : 17.2;
-              try {
-                mapRef.current.animateCamera(
-                  {
-                    center: liveCoord,
-                    heading: resolvedHeading ?? 0,
-                    pitch: 45,
-                    zoom: dynamicZoom,
-                  },
-                  { duration: 600 }
-                );
-              } catch {
-                // Ignore if camera API isn't ready
+            // Off-route check: > 50m from route for 2 consecutive readings (prevents GPS jitter reroutes)
+            const currentRoute = routeCoordsRef.current;
+            if (currentRoute.length >= 2 && !arrivedRef.current) {
+              const offRouteDist = distanceToPolylineMeters(liveCoord, currentRoute);
+              if (offRouteDist > 50) {
+                offRouteCountRef.current += 1;
+                const now = Date.now();
+                if (offRouteCountRef.current >= 2 && now - lastRerouteMsRef.current > 12000) {
+                  offRouteCountRef.current = 0;
+                  lastRerouteMsRef.current = now;
+                  loadRoute(liveCoord, destination, travelModeRef.current, true);
+                }
+              } else {
+                offRouteCountRef.current = 0;
               }
+            }
+
+            // Smooth 3D follow camera locked to driver GPS with speed-based dynamic zoom
+            if (followingCameraRef.current && !userDraggingRef.current && !arrivedRef.current) {
+              hasZoomedInitialRef.current = true;
+              zoomToLivePosition(liveCoord, resolvedHeading, kmh, 600);
             }
           }
         );
@@ -349,9 +571,9 @@ export default function NavigateScreen() {
       mounted = false;
       sub?.remove();
     };
-  }, [destination, followingCamera, steps, activeStepIndex, arrived]);
+  }, [destination?.latitude, destination?.longitude, loadRoute, zoomToLivePosition]);
 
-  // Update active turn step, distance countdown, and off-route rerouting from live position
+  // Update active turn step & distance countdown from live position
   useEffect(() => {
     if (!userPos || steps.length === 0 || arrived) return;
 
@@ -364,17 +586,7 @@ export default function NavigateScreen() {
         setActiveStepIndex((idx) => Math.min(idx + 1, steps.length - 1));
       }
     }
-
-    // Off-route check (> 70 m off road polyline, max once every 15 seconds)
-    if (destination && routeCoords.length >= 2) {
-      const offRouteDist = distanceToPolylineMeters(userPos, routeCoords);
-      const now = Date.now();
-      if (offRouteDist > 70 && now - lastRerouteMsRef.current > 15000) {
-        lastRerouteMsRef.current = now;
-        loadRoute(userPos, destination, travelMode, true);
-      }
-    }
-  }, [userPos, steps, activeStepIndex, arrived, destination, routeCoords, travelMode, loadRoute]);
+  }, [userPos, steps, activeStepIndex, arrived]);
 
   // Remaining distance & ETA computed dynamically from current step onward
   const { remainingMeters, remainingSeconds } = useMemo(() => {
@@ -399,7 +611,7 @@ export default function NavigateScreen() {
     };
   }, [steps, activeStepIndex, distanceToNextTurn, totalDistanceMeters, totalDurationSec]);
 
-  // Check if a real OSM speed bump is right ahead (within 180 m)
+  // Check if a real OSM speed bump is right ahead (within 150 m)
   const upcomingSpeedBump = useMemo(() => {
     if (!userPos || speedBumps.length === 0) return null;
     let closest: { bump: SpeedBump; distance: number } | null = null;
@@ -408,23 +620,115 @@ export default function NavigateScreen() {
         latitude: bump.latitude,
         longitude: bump.longitude,
       });
-      if (d <= 180 && (!closest || d < closest.distance)) {
+      if (d <= 150 && (!closest || d < closest.distance)) {
         closest = { bump, distance: d };
       }
     }
     return closest;
   }, [userPos, speedBumps]);
 
-  // "Caution: Do Not Type & Drive" distraction listener
+  // Check if a real OSM road sign is ahead (within 100 m)
+  const upcomingRoadSign = useMemo(() => {
+    if (!userPos || roadSigns.length === 0) return null;
+    let closest: { sign: RoadSign; distance: number } | null = null;
+    for (const sign of roadSigns) {
+      const d = haversineDistanceMeters(userPos, {
+        latitude: sign.latitude,
+        longitude: sign.longitude,
+      });
+      if (d <= 100 && (!closest || d < closest.distance)) {
+        closest = { sign, distance: d };
+      }
+    }
+    return closest;
+  }, [userPos, roadSigns]);
+
+  // Check if a crowdsourced traffic officer / police checkpoint is ahead (within 500 m)
+  const upcomingPolice = useMemo(() => {
+    if (!userPos || dbHazards.length === 0) return null;
+    let closest: { hazard: RoadHazard; distance: number } | null = null;
+    for (const h of dbHazards) {
+      if (h.type !== 'police') continue;
+      const d = haversineDistanceMeters(userPos, { latitude: h.latitude, longitude: h.longitude });
+      if (d <= 500 && (!closest || d < closest.distance)) {
+        closest = { hazard: h, distance: d };
+      }
+    }
+    return closest;
+  }, [userPos, dbHazards]);
+
+  // Exact live speed limit at current GPS coordinate from OSM `maxspeed` ways or Supabase road_hazards
+  const activeSpeedLimitInfo = useMemo(() => {
+    return getSpeedLimitAtPosition(userPos, speedLimitSegments, dbHazards);
+  }, [userPos, speedLimitSegments, dbHazards]);
+
+  const activeSpeedLimit = activeSpeedLimitInfo?.limitKmh ?? null;
+  const isOverSpeed = activeSpeedLimit !== null && speedKmh > activeSpeedLimit;
+
+  // Refresh nearby POIs automatically whenever driver moves > 1 km
+  useEffect(() => {
+    if (!userPos) return;
+    if (
+      !lastPoiFetchPosRef.current ||
+      haversineDistanceMeters(lastPoiFetchPosRef.current, userPos) > 1000
+    ) {
+      lastPoiFetchPosRef.current = userPos;
+      fetchNearbyPoisAroundCoord(userPos, 2000).then((pois) => {
+        if (pois.length > 0) setNearbyPois(pois);
+      });
+    }
+  }, [userPos]);
+
+  // Smooth fade/slide animation for top-right bump / sign / police alert tile
+  useEffect(() => {
+    Animated.timing(hazardTileAnim, {
+      toValue: (upcomingSpeedBump || upcomingRoadSign || upcomingPolice) && !arrived ? 1 : 0,
+      duration: 240,
+      useNativeDriver: true,
+    }).start();
+  }, [upcomingSpeedBump, upcomingRoadSign, upcomingPolice, arrived, hazardTileAnim]);
+
+  // "Caution: Do Not Type & Drive" distraction listener (smooth top-right pop-up tile)
   useEffect(() => {
     const sub = Keyboard.addListener('keyboardDidShow', () => {
-      if (speedKmh > 12) {
+      if (speedKmhRef.current > 15) {
         setShowTypingWarning(true);
         Keyboard.dismiss();
+        if (typingWarningTimerRef.current) {
+          clearTimeout(typingWarningTimerRef.current);
+        }
+        typingWarningTimerRef.current = setTimeout(() => {
+          setShowTypingWarning(false);
+        }, 4500);
       }
     });
-    return () => sub.remove();
-  }, [speedKmh]);
+    return () => {
+      sub.remove();
+      if (typingWarningTimerRef.current) {
+        clearTimeout(typingWarningTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    Animated.timing(typingTileAnim, {
+      toValue: showTypingWarning ? 1 : 0,
+      duration: 220,
+      useNativeDriver: true,
+    }).start();
+  }, [showTypingWarning, typingTileAnim]);
+
+  // Speak turn-by-turn instruction when advancing to a new step
+  useEffect(() => {
+    if (arrived || steps.length === 0) return;
+    if (activeStepIndex > 0 && spokenStepRef.current !== activeStepIndex) {
+      spokenStepRef.current = activeStepIndex;
+      const step = steps[activeStepIndex];
+      if (step?.instruction) {
+        speakAlert(step.instruction);
+      }
+    }
+  }, [activeStepIndex, steps, arrived, speakAlert]);
 
   // Voice announcement when approaching a speed bump within 150m
   useEffect(() => {
@@ -432,19 +736,133 @@ export default function NavigateScreen() {
       const bumpId = upcomingSpeedBump.bump.id;
       if (spokenBumpRef.current !== bumpId) {
         spokenBumpRef.current = bumpId;
-        const text = `Speed bump ahead in ${Math.round(upcomingSpeedBump.distance)} meters. Slow down.`;
-        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-          try {
-            const utterance = new SpeechSynthesisUtterance(text);
-            utterance.rate = 1.0;
-            window.speechSynthesis.speak(utterance);
-          } catch {
-            // Speech unavailable
-          }
-        }
+        speakAlert(`Speed bump in ${Math.round(upcomingSpeedBump.distance)} meters. Slow down.`);
       }
     }
-  }, [upcomingSpeedBump]);
+  }, [upcomingSpeedBump, speakAlert]);
+
+  // Voice announcement when approaching a road sign within 100m
+  useEffect(() => {
+    if (upcomingRoadSign && upcomingRoadSign.distance <= 100) {
+      const signId = upcomingRoadSign.sign.id;
+      if (spokenSignRef.current !== signId) {
+        spokenSignRef.current = signId;
+        speakAlert(upcomingRoadSign.sign.warningText);
+      }
+    }
+  }, [upcomingRoadSign, speakAlert]);
+
+  // Voice announcement when approaching reported traffic officers within 500m
+  useEffect(() => {
+    if (upcomingPolice && upcomingPolice.distance <= 500) {
+      const policeId = upcomingPolice.hazard.id;
+      if (spokenPoliceRef.current !== policeId) {
+        spokenPoliceRef.current = policeId;
+        speakAlert(`Traffic officers reported ahead in ${Math.round(upcomingPolice.distance)} meters.`);
+      }
+    }
+  }, [upcomingPolice, speakAlert]);
+
+  // Voice warning when exceeding the mapped speed limit (max once every 20 seconds)
+  useEffect(() => {
+    if (!isOverSpeed || arrived) return;
+    const now = Date.now();
+    if (now - lastOverspeedSpokenMsRef.current > 20000) {
+      lastOverspeedSpokenMsRef.current = now;
+      speakAlert(`Slow down. Speed limit is ${activeSpeedLimit} kilometers per hour.`);
+    }
+  }, [isOverSpeed, activeSpeedLimit, arrived, speakAlert]);
+
+  const handleReportPolice = async () => {
+    if (!userPos || reportingPolice) return;
+    setReportingPolice(true);
+    try {
+      const expiresAt = new Date(Date.now() + 45 * 60 * 1000).toISOString();
+      const { data, error } = await supabase
+        .from('road_hazards')
+        .insert({
+          lat: userPos.latitude,
+          lng: userPos.longitude,
+          type: 'police',
+          description: 'Traffic officers reported by a Swift user (expires in 45 min).',
+          reported_by: user?.id ?? null,
+          expires_at: expiresAt,
+        })
+        .select('id')
+        .single();
+
+      if (error) {
+        Alert.alert(
+          'Report Saved Locally',
+          'To share traffic officer alerts with all drivers, run supabase/migrations/20261220_road_hazards.sql in Supabase.'
+        );
+        const localPolice: RoadHazard = {
+          id: `local-police-${Date.now()}`,
+          latitude: userPos.latitude,
+          longitude: userPos.longitude,
+          type: 'police',
+          title: 'Traffic Officers Ahead',
+          description: 'Reported at your current location.',
+          icon: 'shield-account',
+          severity: 'danger',
+        };
+        setDbHazards((prev) => [localPolice, ...prev]);
+      } else {
+        setDbHazards((prev) => [
+          {
+            id: `db-${data.id}`,
+            latitude: userPos.latitude,
+            longitude: userPos.longitude,
+            type: 'police',
+            title: 'Traffic Officers Ahead',
+            description: 'Reported traffic checkpoint (expires in 45 min).',
+            icon: 'shield-account',
+            severity: 'danger',
+          },
+          ...prev,
+        ]);
+        Alert.alert('Reported', 'Traffic officers reported. Nearby drivers will be alerted for 45 minutes.');
+      }
+    } catch {
+      Alert.alert('Error', 'Could not submit report right now.');
+    } finally {
+      setReportingPolice(false);
+    }
+  };
+
+  const handleCancelTrip = () => {
+    Alert.alert(
+      'Cancel Trip?',
+      'Are you sure you want to cancel this trip? You will be refunded within 72 hours.',
+      [
+        { text: 'Keep Trip', style: 'cancel' },
+        {
+          text: 'Yes, Cancel',
+          style: 'destructive',
+          onPress: async () => {
+            if (Platform.OS !== 'web') {
+              Speech.stop().catch?.(() => {});
+            }
+            if (rideId) {
+              try {
+                await supabase
+                  .from('rides')
+                  .update({ status: 'cancelled' })
+                  .eq('id', rideId);
+              } catch {
+                // Ignore if ride update fails
+              }
+            }
+            Alert.alert(
+              'Trip Cancelled',
+              'Your trip has been cancelled. If you paid, you will be refunded within 72 hours.',
+              [{ text: 'OK', onPress: () => router.back() }]
+            );
+          },
+        },
+      ]
+    );
+  };
 
   const currentStep = steps[activeStepIndex];
   const nextStep = steps[activeStepIndex + 1];
@@ -453,19 +871,7 @@ export default function NavigateScreen() {
   const handleRecenterFollow = () => {
     setFollowingCamera(true);
     if (userPos && mapRef.current && Platform.OS !== 'web') {
-      try {
-        mapRef.current.animateCamera(
-          {
-            center: userPos,
-            heading: userHeading,
-            pitch: 45,
-            zoom: 17.2,
-          },
-          { duration: 650 }
-        );
-      } catch {
-        // Ignore
-      }
+      zoomToLivePosition(userPos, userHeading, speedKmh, 650, true);
     }
   };
 
@@ -487,15 +893,15 @@ export default function NavigateScreen() {
     ? {
         latitude: initialOrigin.latitude,
         longitude: initialOrigin.longitude,
-        latitudeDelta: 0.015,
-        longitudeDelta: 0.015,
+        latitudeDelta: 0.0025,
+        longitudeDelta: 0.0025,
       }
     : destination
       ? {
           latitude: destination.latitude,
           longitude: destination.longitude,
-          latitudeDelta: 0.02,
-          longitudeDelta: 0.02,
+          latitudeDelta: 0.004,
+          longitudeDelta: 0.004,
         }
       : undefined;
 
@@ -576,6 +982,16 @@ export default function NavigateScreen() {
           showsCompass={false}
           showsTraffic={true}
           showsBuildings={true}
+          onMapReady={() => {
+            const targetStart = userPos || initialOrigin;
+            if (targetStart && !hasZoomedInitialRef.current) {
+              const rc = routeCoordsRef.current;
+              const lookAhead = rc.length >= 2 ? rc[Math.min(3, rc.length - 1)] : destination;
+              const bearing = lookAhead ? computeBearingDegrees(targetStart, lookAhead) : userHeadingRef.current;
+              hasZoomedInitialRef.current = true;
+              zoomToLivePosition(targetStart, bearing, speedKmhRef.current, 600, true);
+            }
+          }}
           onPanDrag={() => {
             userDraggingRef.current = true;
             setFollowingCamera(false);
@@ -596,6 +1012,7 @@ export default function NavigateScreen() {
                 lineCap="round"
                 lineJoin="round"
                 geodesic={true}
+                zIndex={1}
               />
               <Polyline
                 coordinates={visibleRouteCoords.length >= 2 ? visibleRouteCoords : routeCoords}
@@ -604,6 +1021,7 @@ export default function NavigateScreen() {
                 lineCap="round"
                 lineJoin="round"
                 geodesic={true}
+                zIndex={2}
               />
             </>
           )}
@@ -617,6 +1035,7 @@ export default function NavigateScreen() {
               lineCap="round"
               lineJoin="round"
               geodesic={true}
+              zIndex={3}
             />
           )}
 
@@ -634,6 +1053,64 @@ export default function NavigateScreen() {
                 </View>
               </Marker>
             ))}
+
+          {/* Real OpenStreetMap road signs (stop, yield, lights, crossings, toll) when zoomed in */}
+          {showSpeedBumpsOnMap &&
+            roadSigns.map((sign) => (
+              <Marker
+                key={sign.id}
+                coordinate={{ latitude: sign.latitude, longitude: sign.longitude }}
+                anchor={{ x: 0.5, y: 0.5 }}
+                title={sign.title}
+                description={sign.warningText}>
+                <View style={[styles.roadSignBadge, { borderColor: sign.color }]}>
+                  <MaterialCommunityIcons name={sign.icon as any} size={13} color={sign.color} />
+                </View>
+              </Marker>
+            ))}
+
+          {/* Nearby POIs (restaurants, filling stations, hospitals, airports, schools, clubs, restrooms, rivers, lakes) */}
+          {regionDelta < 0.05 &&
+            nearbyPois.map((poi) => (
+              <Marker
+                key={poi.id}
+                coordinate={{ latitude: poi.latitude, longitude: poi.longitude }}
+                anchor={{ x: 0.5, y: 0.5 }}
+                title={poi.name}
+                description={poi.description}>
+                <View style={[styles.poiBadge, { backgroundColor: poi.color }]}>
+                  <MaterialCommunityIcons name={poi.icon as any} size={12} color="#fff" />
+                </View>
+              </Marker>
+            ))}
+
+          {/* Crowdsourced Supabase hazards & traffic officers */}
+          {dbHazards.map((h) => (
+            <Marker
+              key={h.id}
+              coordinate={{ latitude: h.latitude, longitude: h.longitude }}
+              anchor={{ x: 0.5, y: 0.5 }}
+              title={h.title}
+              description={h.description}>
+              {h.type === 'police' ? (
+                <View style={styles.officerMarkerBadge}>
+                  <Image source={TRAFFIC_OFFICER_ICON} style={styles.officerMarkerImg} resizeMode="contain" />
+                </View>
+              ) : (
+                <View
+                  style={[
+                    styles.hazardBadge,
+                    h.severity === 'warning' && { backgroundColor: '#fef08a', borderColor: '#b45309' },
+                  ]}>
+                  <MaterialCommunityIcons
+                    name={h.icon as any}
+                    size={15}
+                    color={h.severity === 'warning' ? '#78350f' : '#0369a1'}
+                  />
+                </View>
+              )}
+            </Marker>
+          ))}
 
           {/* Geographic Features & Road Hazard Markers */}
           {hazards.map((h) => (
@@ -750,25 +1227,196 @@ export default function NavigateScreen() {
             </View>
           ) : null}
 
-          {/* Real Speed Bump Ahead Warning */}
-          {upcomingSpeedBump && !arrived && (
-            <View style={styles.speedBumpAlert}>
-              <MaterialCommunityIcons name="speedometer-slow" size={18} color="#78350f" />
-              <ThemedText style={styles.speedBumpAlertText}>
-                Speed bump ahead • {formatDistance(upcomingSpeedBump.distance)}
-              </ThemedText>
-            </View>
-          )}
+          {/* Smooth Top-Right Status / Alert Stack (Bumps, Rerouting, Do Not Type & Drive) */}
+          <View style={styles.topRightAlerts} pointerEvents="box-none">
+            {rerouting && !arrived && (
+              <View style={styles.reroutingTile}>
+                <ActivityIndicator size="small" color="#fff" />
+                <ThemedText style={styles.reroutingTileText}>
+                  Recalculating route...
+                </ThemedText>
+              </View>
+            )}
+
+            {upcomingSpeedBump && !arrived && (
+              <Animated.View
+                style={[
+                  styles.topRightBumpTile,
+                  {
+                    opacity: hazardTileAnim,
+                    transform: [
+                      {
+                        translateY: hazardTileAnim.interpolate({
+                          inputRange: [0, 1],
+                          outputRange: [-10, 0],
+                        }),
+                      },
+                    ],
+                  },
+                ]}>
+                <View style={styles.bumpSignIcon}>
+                  <MaterialCommunityIcons name="speedometer-slow" size={18} color="#78350f" />
+                </View>
+                <View style={{ flexShrink: 1 }}>
+                  <ThemedText style={styles.bumpTileTitle}>
+                    Bump in {formatDistance(upcomingSpeedBump.distance)}
+                  </ThemedText>
+                  <ThemedText style={styles.bumpTileSub}>
+                    Slow down ahead
+                  </ThemedText>
+                </View>
+              </Animated.View>
+            )}
+
+            {upcomingPolice && !arrived && (
+              <Animated.View
+                style={[
+                  styles.topRightPoliceTile,
+                  {
+                    opacity: hazardTileAnim,
+                    transform: [
+                      {
+                        translateY: hazardTileAnim.interpolate({
+                          inputRange: [0, 1],
+                          outputRange: [-10, 0],
+                        }),
+                      },
+                    ],
+                  },
+                ]}>
+                <View style={styles.policeIconBox}>
+                  <Image source={TRAFFIC_OFFICER_ICON} style={styles.officerTileImg} resizeMode="contain" />
+                </View>
+                <View style={{ flexShrink: 1 }}>
+                  <ThemedText style={styles.policeTileTitle}>
+                    Police in {formatDistance(upcomingPolice.distance)}
+                  </ThemedText>
+                  <ThemedText style={styles.policeTileSub}>
+                    Reported traffic officers
+                  </ThemedText>
+                </View>
+              </Animated.View>
+            )}
+
+            {upcomingRoadSign && !upcomingSpeedBump && !arrived && (
+              <Animated.View
+                style={[
+                  styles.topRightSignTile,
+                  {
+                    borderColor: upcomingRoadSign.sign.color,
+                    opacity: hazardTileAnim,
+                    transform: [
+                      {
+                        translateY: hazardTileAnim.interpolate({
+                          inputRange: [0, 1],
+                          outputRange: [-10, 0],
+                        }),
+                      },
+                    ],
+                  },
+                ]}>
+                <View style={[styles.roadSignTileIcon, { borderColor: upcomingRoadSign.sign.color }]}>
+                  <MaterialCommunityIcons
+                    name={upcomingRoadSign.sign.icon as any}
+                    size={16}
+                    color={upcomingRoadSign.sign.color}
+                  />
+                </View>
+                <View style={{ flexShrink: 1 }}>
+                  <ThemedText style={styles.signTileTitle}>
+                    {upcomingRoadSign.sign.title} • {formatDistance(upcomingRoadSign.distance)}
+                  </ThemedText>
+                  <ThemedText style={styles.signTileSub} numberOfLines={1}>
+                    {upcomingRoadSign.sign.warningText}
+                  </ThemedText>
+                </View>
+              </Animated.View>
+            )}
+
+            {isOverSpeed && !arrived && (
+              <View style={styles.overspeedTile}>
+                <Ionicons name="speedometer" size={16} color="#fff" />
+                <ThemedText style={styles.overspeedTileText}>
+                  Over limit ({activeSpeedLimit} km/h) • Slow down
+                </ThemedText>
+              </View>
+            )}
+
+            {showTypingWarning && (
+              <Animated.View
+                style={[
+                  styles.topRightCautionTile,
+                  {
+                    opacity: typingTileAnim,
+                    transform: [
+                      {
+                        translateY: typingTileAnim.interpolate({
+                          inputRange: [0, 1],
+                          outputRange: [-10, 0],
+                        }),
+                      },
+                    ],
+                  },
+                ]}>
+                <Pressable
+                  style={styles.cautionTileInner}
+                  onPress={() => setShowTypingWarning(false)}>
+                  <Ionicons name="warning" size={18} color="#dc2626" />
+                  <View style={{ flexShrink: 1 }}>
+                    <ThemedText style={styles.cautionTileTitle}>
+                      Caution: Do not type & drive
+                    </ThemedText>
+                    <ThemedText style={styles.cautionTileSub}>
+                      Moving at {speedKmh} km/h
+                    </ThemedText>
+                  </View>
+                </Pressable>
+              </Animated.View>
+            )}
+          </View>
         </SafeAreaView>
       )}
 
       {/* Floating Right Controls (Native) */}
       {Platform.OS !== 'web' && MapView && (
         <View style={styles.sideControls}>
-          <View style={styles.speedCircle}>
+          {activeSpeedLimit !== null && (
+            <View style={styles.speedLimitSign}>
+              <ThemedText style={styles.speedLimitValue}>
+                {activeSpeedLimit}
+              </ThemedText>
+            </View>
+          )}
+
+          <View
+            style={[
+              styles.speedCircle,
+              { borderColor: isOverSpeed ? '#ef4444' : '#22c55e' },
+            ]}>
             <ThemedText style={styles.speedValue}>{speedKmh}</ThemedText>
             <ThemedText style={styles.speedUnit}>km/h</ThemedText>
           </View>
+
+          <Pressable
+            style={[styles.controlBtn, muted && { backgroundColor: '#111827' }]}
+            onPress={() => {
+              const next = !muted;
+              setMuted(next);
+              if (next && Platform.OS !== 'web') Speech.stop().catch?.(() => {});
+            }}>
+            <Ionicons
+              name={muted ? 'volume-mute' : 'volume-high'}
+              size={20}
+              color={muted ? '#fff' : '#111827'}
+            />
+          </Pressable>
+
+          <Pressable
+            style={styles.reportPoliceBtn}
+            disabled={reportingPolice}
+            onPress={handleReportPolice}>
+            <Image source={TRAFFIC_OFFICER_ICON} style={styles.officerBtnImg} resizeMode="contain" />
+          </Pressable>
 
           <Pressable style={styles.controlBtn} onPress={handleShowOverview}>
             <Ionicons name="map-outline" size={20} color="#111827" />
@@ -803,7 +1451,7 @@ export default function NavigateScreen() {
 
       {/* Bottom Live ETA Bar (Native) */}
       {Platform.OS !== 'web' && MapView && (
-        <View style={styles.bottomBar}>
+        <View style={[styles.bottomBar, { paddingBottom: Math.max(24, insets.bottom + 12) }]}>
           <View style={{ flex: 1 }}>
             <ThemedText style={styles.etaMainText}>
               {loadingRoute ? '--' : formatDuration(remainingSeconds)}
@@ -827,9 +1475,9 @@ export default function NavigateScreen() {
             <ThemedText type="smallBold">Steps</ThemedText>
           </Pressable>
 
-          <Pressable style={styles.exitBtn} onPress={() => router.back()}>
+          <Pressable style={styles.exitBtn} onPress={handleCancelTrip}>
             <ThemedText style={{ color: '#fff', fontWeight: '700', fontSize: 14 }}>
-              Exit
+              Cancel
             </ThemedText>
           </Pressable>
         </View>
@@ -885,32 +1533,6 @@ export default function NavigateScreen() {
                 );
               })}
             </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
-      {/* "Caution: Do Not Type & Drive" Warning Modal */}
-      <Modal
-        visible={showTypingWarning}
-        animationType="fade"
-        transparent={true}
-        onRequestClose={() => setShowTypingWarning(false)}>
-        <View style={styles.modalOverlay}>
-          <View style={styles.warningCard}>
-            <View style={styles.warningIconCircle}>
-              <Ionicons name="warning" size={32} color="#dc2626" />
-            </View>
-            <ThemedText type="subtitle" style={{ color: '#111827', textAlign: 'center', fontSize: 18 }}>
-              Caution: Do Not Type & Drive!
-            </ThemedText>
-            <ThemedText type="small" style={{ color: '#4b5563', textAlign: 'center', lineHeight: 20 }}>
-              Interactive typing is strictly disabled while your vehicle is moving ({speedKmh} km/h) to prevent driver distraction. Please focus on the road.
-            </ThemedText>
-            <Pressable style={styles.warningBtn} onPress={() => setShowTypingWarning(false)}>
-              <ThemedText style={{ color: '#fff', fontWeight: '700', fontSize: 15 }}>
-                I Understand & Safe Drive
-              </ThemedText>
-            </Pressable>
           </View>
         </View>
       </Modal>
@@ -1041,43 +1663,107 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     flexShrink: 1,
   },
-  speedBumpAlert: {
+  topRightAlerts: {
+    alignSelf: 'flex-end',
+    alignItems: 'flex-end',
+    gap: 8,
+    marginTop: 4,
+    maxWidth: '78%',
+  },
+  reroutingTile: {
     flexDirection: 'row',
     alignItems: 'center',
-    alignSelf: 'flex-start',
-    backgroundColor: '#fef3c7',
-    borderColor: '#f59e0b',
-    borderWidth: 1,
-    borderRadius: 20,
+    gap: 8,
+    backgroundColor: '#1d4ed8',
+    borderRadius: 14,
     paddingHorizontal: 12,
-    paddingVertical: 6,
-    gap: 6,
+    paddingVertical: 8,
     shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.15,
-    shadowRadius: 4,
-    elevation: 4,
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.22,
+    shadowRadius: 5,
+    elevation: 6,
   },
-  speedBumpAlertText: {
-    color: '#78350f',
+  reroutingTileText: {
+    color: '#fff',
     fontSize: 12,
     fontWeight: '700',
   },
-  sideControls: {
-    position: 'absolute',
-    right: Spacing.three,
-    bottom: 130,
-    gap: 10,
+  topRightBumpTile: {
+    flexDirection: 'row',
     alignItems: 'center',
-    zIndex: 25,
+    gap: 8,
+    backgroundColor: '#fef3c7',
+    borderColor: '#f59e0b',
+    borderWidth: 1.5,
+    borderRadius: 14,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.2,
+    shadowRadius: 6,
+    elevation: 6,
   },
-  speedCircle: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
+  bumpSignIcon: {
+    width: 30,
+    height: 30,
+    borderRadius: 8,
+    backgroundColor: '#fde68a',
+    borderWidth: 1.5,
+    borderColor: '#b45309',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  bumpTileTitle: {
+    color: '#78350f',
+    fontSize: 12,
+    fontWeight: '800',
+    lineHeight: 15,
+  },
+  bumpTileSub: {
+    color: '#92400e',
+    fontSize: 10,
+    fontWeight: '600',
+    lineHeight: 13,
+  },
+  topRightCautionTile: {
+    backgroundColor: '#fef2f2',
+    borderColor: '#ef4444',
+    borderWidth: 1.5,
+    borderRadius: 14,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.22,
+    shadowRadius: 6,
+    elevation: 7,
+  },
+  cautionTileInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  cautionTileTitle: {
+    color: '#991b1b',
+    fontSize: 12,
+    fontWeight: '800',
+    lineHeight: 15,
+  },
+  cautionTileSub: {
+    color: '#b91c1c',
+    fontSize: 10,
+    fontWeight: '600',
+    lineHeight: 13,
+  },
+  speedLimitSign: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
     backgroundColor: '#fff',
-    borderWidth: 2,
-    borderColor: '#111827',
+    borderWidth: 5,
+    borderColor: '#dc2626',
     justifyContent: 'center',
     alignItems: 'center',
     shadowColor: '#000',
@@ -1086,16 +1772,200 @@ const styles = StyleSheet.create({
     shadowRadius: 4,
     elevation: 5,
   },
-  speedValue: {
+  speedLimitValue: {
     fontSize: 16,
-    fontWeight: '800',
+    fontWeight: '900',
     color: '#111827',
     lineHeight: 18,
+  },
+  sideControls: {
+    position: 'absolute',
+    right: Spacing.three,
+    bottom: 112,
+    gap: 7,
+    alignItems: 'center',
+    zIndex: 25,
+  },
+  speedCircle: {
+    width: 60,
+    height: 60,
+    borderRadius: 30,
+    backgroundColor: '#111827',
+    borderWidth: 4,
+    borderColor: '#22c55e',
+    justifyContent: 'center',
+    alignItems: 'center',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.25,
+    shadowRadius: 4,
+    elevation: 6,
+  },
+  speedValue: {
+    fontSize: 19,
+    fontWeight: '800',
+    color: '#fff',
+    lineHeight: 21,
   },
   speedUnit: {
     fontSize: 9,
     fontWeight: '600',
-    color: '#6b7280',
+    color: '#9ca3af',
+  },
+  reportPoliceBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: '#dbeafe',
+    borderWidth: 1.5,
+    borderColor: '#1d4ed8',
+    justifyContent: 'center',
+    alignItems: 'center',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.2,
+    shadowRadius: 4,
+    elevation: 5,
+  },
+  roadSignBadge: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: '#fff',
+    borderWidth: 2,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  poiBadge: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 1.5,
+    borderColor: '#fff',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  topRightPoliceTile: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#eff6ff',
+    borderColor: '#1d4ed8',
+    borderWidth: 1.5,
+    borderRadius: 14,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.2,
+    shadowRadius: 6,
+    elevation: 6,
+  },
+  policeIconBox: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: '#eff6ff',
+    borderWidth: 1.5,
+    borderColor: '#1d4ed8',
+    justifyContent: 'center',
+    alignItems: 'center',
+    overflow: 'hidden',
+  },
+  officerMarkerBadge: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: '#ffffff',
+    borderWidth: 2.5,
+    borderColor: '#1d4ed8',
+    justifyContent: 'center',
+    alignItems: 'center',
+    overflow: 'hidden',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.28,
+    shadowRadius: 4,
+    elevation: 6,
+  },
+  officerMarkerImg: {
+    width: 30,
+    height: 30,
+  },
+  officerTileImg: {
+    width: 26,
+    height: 26,
+  },
+  officerBtnImg: {
+    width: 30,
+    height: 30,
+  },
+  policeTileTitle: {
+    color: '#1e3a8a',
+    fontSize: 12,
+    fontWeight: '800',
+    lineHeight: 15,
+  },
+  policeTileSub: {
+    color: '#1d4ed8',
+    fontSize: 10,
+    fontWeight: '600',
+    lineHeight: 13,
+  },
+  topRightSignTile: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#fff',
+    borderWidth: 1.5,
+    borderRadius: 14,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.18,
+    shadowRadius: 5,
+    elevation: 6,
+  },
+  roadSignTileIcon: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    borderWidth: 2,
+    backgroundColor: '#fff',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  signTileTitle: {
+    color: '#111827',
+    fontSize: 12,
+    fontWeight: '800',
+    lineHeight: 15,
+  },
+  signTileSub: {
+    color: '#4b5563',
+    fontSize: 10,
+    fontWeight: '600',
+    lineHeight: 13,
+  },
+  overspeedTile: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#dc2626',
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.25,
+    shadowRadius: 5,
+    elevation: 7,
+  },
+  overspeedTileText: {
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '800',
   },
   controlBtn: {
     width: 44,

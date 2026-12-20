@@ -41,13 +41,14 @@ const LEAFLET_HTML = `<!DOCTYPE html>
     box-shadow: 0 1px 4px rgba(0,0,0,0.25);
   }
   .pickup-dot {
-    width: 16px; height: 16px; border-radius: 8px; background: #2563eb;
-    border: 3px solid #fff; box-shadow: 0 2px 6px rgba(0,0,0,0.35);
+    width: 32px; height: 32px; border-radius: 16px; background: #2563eb;
+    border: 2px solid #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.35);
+    display: flex; align-items: center; justify-content: center;
   }
   .dest-pin {
-    width: 20px; height: 20px; border-radius: 10px 10px 10px 0; background: #dc2626;
-    border: 2px solid #fff; transform: rotate(-45deg);
-    box-shadow: 0 2px 6px rgba(0,0,0,0.35);
+    width: 32px; height: 32px; border-radius: 16px; background: #dc2626;
+    border: 2px solid #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.35);
+    display: flex; align-items: center; justify-content: center;
   }
   .driver-dot {
     width: 28px; height: 28px; border-radius: 14px; background: #064e3b; color: #fff;
@@ -121,7 +122,7 @@ const LEAFLET_HTML = `<!DOCTYPE html>
       const ll = [p.pickup.latitude, p.pickup.longitude];
       if (!pickupMarker) {
         pickupMarker = L.marker(ll, {
-          icon: L.divIcon({ className: '', html: '<div class="pickup-dot"></div>', iconSize: [16, 16], iconAnchor: [8, 8] })
+          icon: L.divIcon({ className: '', html: '<div class="pickup-dot"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg></div>', iconSize: [32, 32], iconAnchor: [16, 16] })
         }).addTo(map);
       } else {
         pickupMarker.setLatLng(ll);
@@ -137,7 +138,7 @@ const LEAFLET_HTML = `<!DOCTYPE html>
       const ll = [p.destination.latitude, p.destination.longitude];
       if (!destMarker) {
         destMarker = L.marker(ll, {
-          icon: L.divIcon({ className: '', html: '<div class="dest-pin"></div>', iconSize: [20, 20], iconAnchor: [10, 20] })
+          icon: L.divIcon({ className: '', html: '<div class="dest-pin"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/></svg></div>', iconSize: [32, 32], iconAnchor: [16, 16] })
         }).addTo(map);
       } else {
         destMarker.setLatLng(ll);

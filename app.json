@@ -10,6 +10,9 @@
     "ios": {
       "icon": "./assets/images/icon.png",
       "bundleIdentifier": "com.swiftke.app",
+      "config": {
+        "googleMapsApiKey": "AIzaSyBkX56o3DQvZp2tVZZ4mqfne6nZr7gkIXo"
+      },
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false
       }
@@ -19,6 +22,11 @@
       "adaptiveIcon": {
         "backgroundColor": "#0B0F1A",
         "foregroundImage": "./assets/images/icon.png"
+      },
+      "config": {
+        "googleMaps": {
+          "apiKey": "AIzaSyBkX56o3DQvZp2tVZZ4mqfne6nZr7gkIXo"
+        }
       },
       "permissions": [
         "INTERNET",
@@ -35,6 +43,7 @@
     },
     "plugins": [
       "expo-router",
+      "react-native-maps",
       [
         "expo-splash-screen",
         {
@@ -49,7 +58,8 @@
         {
           "android": {
             "minSdkVersion": 26,
-            "enableMinifyInReleaseBuilds": false
+            "enableMinifyInReleaseBuilds": false,
+            "usesCleartextTraffic": true
           }
         }
       ]

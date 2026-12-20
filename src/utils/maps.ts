@@ -1,4 +1,5 @@
 import * as Location from 'expo-location';
+import { Platform } from 'react-native';
 
 export interface Coord {
   latitude: number;
@@ -43,11 +44,53 @@ export interface SpeedBump {
   kind: string;
 }
 
+export interface SpeedLimitSegment {
+  id: string;
+  limitKmh: number;
+  roadName?: string;
+  coordinates: Coord[];
+}
+
+export type RoadSignKind = 'stop' | 'give_way' | 'traffic_signals' | 'crossing' | 'toll_booth';
+
+export interface RoadSign {
+  id: string;
+  latitude: number;
+  longitude: number;
+  kind: RoadSignKind;
+  title: string;
+  warningText: string;
+  icon: string;
+  color: string;
+}
+
+export type NearbyPoiCategory =
+  | 'restaurant'
+  | 'fuel'
+  | 'hospital'
+  | 'airport'
+  | 'school'
+  | 'club'
+  | 'restroom'
+  | 'river'
+  | 'lake';
+
+export interface NearbyPoi {
+  id: string;
+  latitude: number;
+  longitude: number;
+  category: NearbyPoiCategory;
+  name: string;
+  description: string;
+  icon: string;
+  color: string;
+}
+
 export interface RoadHazard {
   id: string;
   latitude: number;
   longitude: number;
-  type: 'speed_bump' | 'construction' | 'escarpment' | 'river' | 'speed_limit' | 'roundabout' | 'highway_merge';
+  type: 'speed_bump' | 'construction' | 'escarpment' | 'river' | 'speed_limit' | 'roundabout' | 'highway_merge' | 'police' | 'stop';
   title: string;
   description: string;
   icon: string;
@@ -73,6 +116,308 @@ export function getGoogleMapsApiKey(): string {
     process.env.EXPO_PUBLIC_GOOGLE_MAPS_APIKEY ||
     ''
   ).trim();
+}
+
+let googleRoutesUnauthorized = true;
+
+const osmPlaceCache = new Map<string, PlaceDetails>();
+
+function extractGoogleErrorMessage(rawText: string, fallback: string): string {
+  try {
+    const parsed = JSON.parse(rawText);
+    const msg = parsed?.error?.message;
+    if (typeof msg === 'string' && msg.trim()) {
+      return msg.trim();
+    }
+  } catch {
+    // Not JSON; fall through
+  }
+  return rawText.trim().slice(0, 160) || fallback;
+}
+
+function mapOsrmManeuver(type?: string, modifier?: string): string {
+  const t = String(type || '').toLowerCase();
+  const m = String(modifier || '').toLowerCase();
+
+  if (t === 'depart') return 'DEPART';
+  if (t === 'arrive') return 'ARRIVE';
+  if (t === 'roundabout' || t === 'rotary' || t === 'roundabout turn') {
+    return m.includes('left') ? 'ROUNDABOUT_LEFT' : 'ROUNDABOUT_RIGHT';
+  }
+  if (t === 'merge') return 'MERGE';
+  if (t === 'fork') return m.includes('left') ? 'FORK_LEFT' : 'FORK_RIGHT';
+  if (t === 'on ramp' || t === 'off ramp') {
+    return m.includes('left') ? 'RAMP_LEFT' : 'RAMP_RIGHT';
+  }
+  if (t === 'new name' || t === 'continue') return 'STRAIGHT';
+
+  if (m === 'uturn') return 'UTURN_RIGHT';
+  if (m === 'sharp left') return 'TURN_SHARP_LEFT';
+  if (m === 'sharp right') return 'TURN_SHARP_RIGHT';
+  if (m === 'slight left') return 'TURN_SLIGHT_LEFT';
+  if (m === 'slight right') return 'TURN_SLIGHT_RIGHT';
+  if (m === 'left') return 'TURN_LEFT';
+  if (m === 'right') return 'TURN_RIGHT';
+  return 'STRAIGHT';
+}
+
+function buildOsrmInstruction(maneuver: string, streetName: string, type?: string): string {
+  if (maneuver === 'ARRIVE') return 'Arrive at destination';
+  const base =
+    String(type || '').toLowerCase() === 'depart'
+      ? 'Head out'
+      : formatManeuverLabel(maneuver);
+  const name = streetName.trim();
+  return name ? `${base} onto ${name}` : base;
+}
+
+async function searchPlacesWithNominatim(
+  query: string,
+  biasCenter?: Coord | null
+): Promise<PlacePrediction[]> {
+  const params = new URLSearchParams({
+    q: query,
+    format: 'jsonv2',
+    addressdetails: '1',
+    limit: '6',
+  });
+
+  if (biasCenter) {
+    const delta = 0.6;
+    params.set(
+      'viewbox',
+      `${(biasCenter.longitude - delta).toFixed(4)},${(biasCenter.latitude + delta).toFixed(4)},${(biasCenter.longitude + delta).toFixed(4)},${(biasCenter.latitude - delta).toFixed(4)}`
+    );
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const response = await fetch(
+      `https://nominatim.openstreetmap.org/search?${params.toString()}`,
+      {
+        headers: {
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error('Unable to search places right now.');
+    }
+
+    const items = await response.json();
+    if (!Array.isArray(items)) return [];
+
+    return items
+      .filter((item: any) => item?.lat && item?.lon && item?.display_name)
+      .map((item: any) => {
+        const latitude = Number(item.lat);
+        const longitude = Number(item.lon);
+        const displayName = String(item.display_name);
+        const parts = displayName.split(',').map((p) => p.trim()).filter(Boolean);
+        const mainText = String(item.name || parts[0] || displayName);
+        const secondaryText = parts.slice(1).join(', ') || displayName;
+        const placeId = `osm:${item.place_id ?? `${latitude},${longitude}`}`;
+
+        osmPlaceCache.set(placeId, {
+          placeId,
+          name: mainText,
+          formattedAddress: displayName,
+          latitude,
+          longitude,
+        });
+
+        return {
+          placeId,
+          description: displayName,
+          mainText,
+          secondaryText,
+        };
+      });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function fetchOsrmJson(url: string): Promise<any> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) {
+      throw new Error(`Routing service returned (${response.status}).`);
+    }
+    return await response.json();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function computeOsrmRoadRoute(origin: Coord, destination: Coord): Promise<RouteResult> {
+  const queryPath =
+    `/route/v1/driving/` +
+    `${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}` +
+    `?overview=full&geometries=polyline&steps=true`;
+
+  // On Android devices where OkHttp rejects Let's Encrypt's Root YE -> ISRG Root X2 chain
+  // (SSLHandshakeException), retry over HTTP on native. Keep HTTPS-only on web.
+  const endpoints =
+    Platform.OS === 'web'
+      ? [`https://router.project-osrm.org${queryPath}`]
+      : [`https://router.project-osrm.org${queryPath}`, `http://router.project-osrm.org${queryPath}`];
+
+  let data: any = null;
+  let lastErr: unknown = null;
+
+  for (const url of endpoints) {
+    try {
+      data = await fetchOsrmJson(url);
+      break;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  if (!data) {
+    throw lastErr instanceof Error
+      ? lastErr
+      : new Error('Unable to reach road routing service.');
+  }
+
+  const route = data?.routes?.[0];
+  if (data?.code !== 'Ok' || !route) {
+    throw new Error('No road route found between these locations.');
+  }
+
+  const stitchedCoords: Coord[] = [];
+  const steps: NavigationStep[] = [];
+  const rawLegs = Array.isArray(route.legs) ? route.legs : [];
+
+  for (const leg of rawLegs) {
+    const rawSteps = Array.isArray(leg?.steps) ? leg.steps : [];
+    for (const s of rawSteps) {
+      const stepCoords = typeof s?.geometry === 'string' ? decodePolyline(s.geometry) : [];
+      if (stepCoords.length > 0) {
+        appendCoords(stitchedCoords, stepCoords);
+      }
+
+      const loc = Array.isArray(s?.maneuver?.location) ? s.maneuver.location : null;
+      const startLocation: Coord =
+        loc && typeof loc[1] === 'number' && typeof loc[0] === 'number'
+          ? { latitude: loc[1], longitude: loc[0] }
+          : stepCoords[0] || origin;
+      const endLocation: Coord = stepCoords[stepCoords.length - 1] || destination;
+
+      const stepDist = Number(s?.distance) || 0;
+      const stepDur = Number(s?.duration) || 0;
+      const maneuverType = s?.maneuver?.type;
+      const maneuver = mapOsrmManeuver(maneuverType, s?.maneuver?.modifier);
+      const instruction = buildOsrmInstruction(maneuver, String(s?.name || ''), maneuverType);
+
+      steps.push({
+        index: steps.length,
+        distanceMeters: stepDist,
+        distanceText: formatDistance(stepDist),
+        durationSeconds: stepDur,
+        durationText: formatDuration(stepDur),
+        maneuver,
+        instruction,
+        startLocation,
+        endLocation,
+        coordinates: stepCoords,
+      });
+    }
+  }
+
+  const overviewCoords = typeof route?.geometry === 'string' ? decodePolyline(route.geometry) : [];
+  const finalCoords = stitchedCoords.length >= 2 ? stitchedCoords : overviewCoords;
+  if (finalCoords.length < 2) {
+    throw new Error('No road route geometry returned.');
+  }
+
+  const distanceMeters = Number(route.distance) || 0;
+  const durationSeconds = Number(route.duration) || 0;
+
+  return {
+    coordinates: finalCoords,
+    steps,
+    distanceMeters,
+    distanceKm: distanceMeters / 1000,
+    durationSeconds,
+    durationMinutes: Math.max(1, Math.round(durationSeconds / 60)),
+    distanceText: formatDistance(distanceMeters),
+    durationText: formatDuration(durationSeconds),
+    arrivalTimeText: formatArrivalTime(durationSeconds),
+  };
+}
+
+function computeFallbackRoute(origin: Coord, destination: Coord): RouteResult {
+  const distMeters = haversineDistanceMeters(origin, destination);
+  const distanceKm = distMeters / 1000;
+  const durationSeconds = Math.max(60, Math.round(distMeters / 8.33));
+  const durationMinutes = Math.max(1, Math.round(durationSeconds / 60));
+
+  const midLat = (origin.latitude + destination.latitude) / 2 + (destination.longitude - origin.longitude) * 0.001;
+  const midLng = (origin.longitude + destination.longitude) / 2 - (destination.latitude - origin.latitude) * 0.001;
+
+  const points = [
+    origin,
+    { latitude: midLat, longitude: origin.longitude },
+    { latitude: midLat, longitude: destination.longitude },
+    destination,
+  ];
+
+  const fullCoords: Coord[] = [origin];
+  for (let i = 0; i < points.length - 1; i++) {
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const segSteps = 5;
+    for (let s = 1; s <= segSteps; s++) {
+      const r = s / segSteps;
+      fullCoords.push({
+        latitude: p1.latitude + (p2.latitude - p1.latitude) * r,
+        longitude: p1.longitude + (p2.longitude - p1.longitude) * r,
+      });
+    }
+  }
+
+  const stepsCount = fullCoords.length - 1;
+  const stepDist = distMeters / stepsCount;
+  const stepDur = durationSeconds / stepsCount;
+  const steps: NavigationStep[] = [];
+
+  for (let i = 0; i < stepsCount; i++) {
+    const startLoc = fullCoords[i];
+    const endLoc = fullCoords[i + 1];
+    steps.push({
+      index: i,
+      distanceMeters: stepDist,
+      distanceText: formatDistance(stepDist),
+      durationSeconds: stepDur,
+      durationText: formatDuration(stepDur),
+      maneuver: i === 0 ? 'DEPART' : i === stepsCount - 1 ? 'ARRIVE' : 'TURN_RIGHT',
+      instruction: i === 0 ? 'Head out' : i === stepsCount - 1 ? 'Arrive at destination' : 'Turn onto connecting street',
+      startLocation: startLoc,
+      endLocation: endLoc,
+      coordinates: [startLoc, endLoc],
+    });
+  }
+
+  return {
+    coordinates: fullCoords,
+    steps,
+    distanceMeters: distMeters,
+    distanceKm,
+    durationSeconds,
+    durationMinutes,
+    distanceText: formatDistance(distMeters),
+    durationText: formatDuration(durationSeconds),
+    arrivalTimeText: formatArrivalTime(durationSeconds),
+  };
 }
 
 /**
@@ -374,8 +719,12 @@ export async function searchPlaces(
   biasCenter?: Coord | null
 ): Promise<PlacePrediction[]> {
   const trimmed = query.trim();
+  if (!trimmed) return [];
+
   const apiKey = getGoogleMapsApiKey();
-  if (!trimmed || !apiKey) return [];
+  if (!apiKey) {
+    return searchPlacesWithNominatim(trimmed, biasCenter);
+  }
 
   const body: Record<string, any> = {
     input: trimmed,
@@ -393,43 +742,59 @@ export async function searchPlaces(
     };
   }
 
-  const response = await fetch('https://places.googleapis.com/v1/places:autocomplete', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Goog-Api-Key': apiKey,
-    },
-    body: JSON.stringify(body),
-  });
-
-  if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(`Place search failed (${response.status}): ${errText || response.statusText}`);
-  }
-
-  const data = await response.json();
-  const suggestions = Array.isArray(data?.suggestions) ? data.suggestions : [];
-
-  return suggestions
-    .filter((s: any) => s?.placePrediction?.placeId)
-    .map((s: any) => {
-      const p = s.placePrediction;
-      const description = p.text?.text || p.structuredFormat?.mainText?.text || '';
-      return {
-        placeId: p.placeId as string,
-        description,
-        mainText: p.structuredFormat?.mainText?.text || description.split(',')[0] || description,
-        secondaryText: p.structuredFormat?.secondaryText?.text || description,
-      };
+  try {
+    const response = await fetch('https://places.googleapis.com/v1/places:autocomplete', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': apiKey,
+      },
+      body: JSON.stringify(body),
     });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      const cleanMsg = extractGoogleErrorMessage(errText, response.statusText);
+      if (response.status === 401 || response.status === 403) {
+        console.warn(`Google Places API (${response.status}): ${cleanMsg}. Falling back to OpenStreetMap search.`);
+        return searchPlacesWithNominatim(trimmed, biasCenter);
+      }
+      throw new Error(`Place search failed (${response.status}): ${cleanMsg}`);
+    }
+
+    const data = await response.json();
+    const suggestions = Array.isArray(data?.suggestions) ? data.suggestions : [];
+
+    return suggestions
+      .filter((s: any) => s?.placePrediction?.placeId)
+      .map((s: any) => {
+        const p = s.placePrediction;
+        const description = p.text?.text || p.structuredFormat?.mainText?.text || '';
+        return {
+          placeId: p.placeId as string,
+          description,
+          mainText: p.structuredFormat?.mainText?.text || description.split(',')[0] || description,
+          secondaryText: p.structuredFormat?.secondaryText?.text || description,
+        };
+      });
+  } catch (err) {
+    console.warn('Google Places autocomplete unavailable, falling back to OpenStreetMap search:', err);
+    return searchPlacesWithNominatim(trimmed, biasCenter);
+  }
 }
 
 /**
  * Fetches exact coordinates & formatted address via Google Places API (New).
  */
 export async function fetchPlaceDetails(placeId: string): Promise<PlaceDetails | null> {
+  if (!placeId) return null;
+
+  if (placeId.startsWith('osm:')) {
+    return osmPlaceCache.get(placeId) ?? null;
+  }
+
   const apiKey = getGoogleMapsApiKey();
-  if (!placeId || !apiKey) return null;
+  if (!apiKey) return null;
 
   const response = await fetch(
     `https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`,
@@ -444,7 +809,8 @@ export async function fetchPlaceDetails(placeId: string): Promise<PlaceDetails |
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
-    throw new Error(`Place details failed (${response.status}): ${errText || response.statusText}`);
+    const cleanMsg = extractGoogleErrorMessage(errText, response.statusText);
+    throw new Error(`Place details failed (${response.status}): ${cleanMsg}`);
   }
 
   const data = await response.json();
@@ -527,120 +893,132 @@ export async function computeRoadRoute(
   travelMode: TravelMode = 'DRIVE'
 ): Promise<RouteResult> {
   const apiKey = getGoogleMapsApiKey();
-  if (!apiKey) {
-    throw new Error('Google Maps API key is missing. Set EXPO_PUBLIC_GOOGLE_MAPS_API_KEY in .env.');
-  }
-
-  const attempts: { mode: TravelMode; traffic: boolean }[] =
-    travelMode === 'TWO_WHEELER'
-      ? [
-          { mode: 'TWO_WHEELER', traffic: true },
-          { mode: 'TWO_WHEELER', traffic: false },
-          { mode: 'DRIVE', traffic: true },
-          { mode: 'DRIVE', traffic: false },
-        ]
-      : [
-          { mode: 'DRIVE', traffic: true },
-          { mode: 'DRIVE', traffic: false },
-        ];
 
   let lastError = 'No road route found between these locations.';
 
-  for (const attempt of attempts) {
-    const response = await requestComputeRoutes(origin, destination, attempt.mode, attempt.traffic, apiKey);
-    if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      lastError = `Routes API error (${response.status}): ${errText || response.statusText}`;
-      continue;
-    }
+  if (apiKey && !googleRoutesUnauthorized) {
+    const attempts: { mode: TravelMode; traffic: boolean }[] =
+      travelMode === 'TWO_WHEELER'
+        ? [
+            { mode: 'TWO_WHEELER', traffic: true },
+            { mode: 'TWO_WHEELER', traffic: false },
+            { mode: 'DRIVE', traffic: true },
+            { mode: 'DRIVE', traffic: false },
+          ]
+        : [
+            { mode: 'DRIVE', traffic: true },
+            { mode: 'DRIVE', traffic: false },
+          ];
 
-    const data = await response.json();
-    const route = data?.routes?.[0];
-    if (!route) continue;
-
-    // Stitch step polylines first for the sharpest curves along roundabouts & main roads
-    const stitchedCoords: Coord[] = [];
-    const steps: NavigationStep[] = [];
-    const rawLegs = Array.isArray(route.legs) ? route.legs : [];
-
-    for (const leg of rawLegs) {
-      const rawSteps = Array.isArray(leg?.steps) ? leg.steps : [];
-      for (const s of rawSteps) {
-        const stepEncoded = s?.polyline?.encodedPolyline;
-        const stepCoords = typeof stepEncoded === 'string' ? decodePolyline(stepEncoded) : [];
-        if (stepCoords.length > 0) {
-          appendCoords(stitchedCoords, stepCoords);
-        }
-
-        const startLat = s?.startLocation?.latLng?.latitude;
-        const startLng = s?.startLocation?.latLng?.longitude;
-        const endLat = s?.endLocation?.latLng?.latitude;
-        const endLng = s?.endLocation?.latLng?.longitude;
-
-        const startLocation: Coord =
-          typeof startLat === 'number' && typeof startLng === 'number'
-            ? { latitude: startLat, longitude: startLng }
-            : stepCoords[0] || origin;
-        const endLocation: Coord =
-          typeof endLat === 'number' && typeof endLng === 'number'
-            ? { latitude: endLat, longitude: endLng }
-            : stepCoords[stepCoords.length - 1] || destination;
-
-        const stepDist = Number(s?.distanceMeters) || 0;
-        const stepDur = parseDurationSeconds(s?.staticDuration);
-        const maneuver = String(s?.navigationInstruction?.maneuver || 'STRAIGHT');
-        const instruction =
-          String(s?.navigationInstruction?.instructions || '').trim() ||
-          formatManeuverLabel(maneuver);
-
-        steps.push({
-          index: steps.length,
-          distanceMeters: stepDist,
-          distanceText: formatDistance(stepDist),
-          durationSeconds: stepDur,
-          durationText: formatDuration(stepDur),
-          maneuver,
-          instruction,
-          startLocation,
-          endLocation,
-          coordinates: stepCoords,
-        });
+    for (const attempt of attempts) {
+      let response: Response;
+      try {
+        response = await requestComputeRoutes(origin, destination, attempt.mode, attempt.traffic, apiKey);
+      } catch (err: any) {
+        lastError = err?.message || 'Network error while contacting Google Routes API.';
+        break;
       }
+
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        const cleanMsg = extractGoogleErrorMessage(errText, response.statusText);
+        lastError = `Routes API error (${response.status}): ${cleanMsg}`;
+
+        // Short-circuit permission/auth errors and remember status to avoid repeating failing calls
+        if (response.status === 401 || response.status === 403) {
+          googleRoutesUnauthorized = true;
+          break;
+        }
+        continue;
+      }
+
+      const data = await response.json();
+      const route = data?.routes?.[0];
+      if (!route) continue;
+
+      // Stitch step polylines first for the sharpest curves along roundabouts & main roads
+      const stitchedCoords: Coord[] = [];
+      const steps: NavigationStep[] = [];
+      const rawLegs = Array.isArray(route.legs) ? route.legs : [];
+
+      for (const leg of rawLegs) {
+        const rawSteps = Array.isArray(leg?.steps) ? leg.steps : [];
+        for (const s of rawSteps) {
+          const stepEncoded = s?.polyline?.encodedPolyline;
+          const stepCoords = typeof stepEncoded === 'string' ? decodePolyline(stepEncoded) : [];
+          if (stepCoords.length > 0) {
+            appendCoords(stitchedCoords, stepCoords);
+          }
+
+          const startLat = s?.startLocation?.latLng?.latitude;
+          const startLng = s?.startLocation?.latLng?.longitude;
+          const endLat = s?.endLocation?.latLng?.latitude;
+          const endLng = s?.endLocation?.latLng?.longitude;
+
+          const startLocation: Coord =
+            typeof startLat === 'number' && typeof startLng === 'number'
+              ? { latitude: startLat, longitude: startLng }
+              : stepCoords[0] || origin;
+          const endLocation: Coord =
+            typeof endLat === 'number' && typeof endLng === 'number'
+              ? { latitude: endLat, longitude: endLng }
+              : stepCoords[stepCoords.length - 1] || destination;
+
+          const stepDist = Number(s?.distanceMeters) || 0;
+          const stepDur = parseDurationSeconds(s?.staticDuration);
+          const maneuver = String(s?.navigationInstruction?.maneuver || 'STRAIGHT');
+          const instruction =
+            String(s?.navigationInstruction?.instructions || '').trim() ||
+            formatManeuverLabel(maneuver);
+
+          steps.push({
+            index: steps.length,
+            distanceMeters: stepDist,
+            distanceText: formatDistance(stepDist),
+            durationSeconds: stepDur,
+            durationText: formatDuration(stepDur),
+            maneuver,
+            instruction,
+            startLocation,
+            endLocation,
+            coordinates: stepCoords,
+          });
+        }
+      }
+
+      const overviewEncoded = route?.polyline?.encodedPolyline;
+      const overviewCoords = typeof overviewEncoded === 'string' ? decodePolyline(overviewEncoded) : [];
+      const finalCoords = stitchedCoords.length >= 2 ? stitchedCoords : overviewCoords;
+      if (finalCoords.length < 2) continue;
+
+      const distanceMeters = Number(route.distanceMeters) || 0;
+      const durationSeconds = parseDurationSeconds(route.duration);
+      const distanceKm = distanceMeters / 1000;
+      const durationMinutes = Math.max(1, Math.round(durationSeconds / 60));
+
+      return {
+        coordinates: finalCoords,
+        steps,
+        distanceMeters,
+        distanceKm,
+        durationSeconds,
+        durationMinutes,
+        distanceText: formatDistance(distanceMeters),
+        durationText: formatDuration(durationSeconds),
+        arrivalTimeText: formatArrivalTime(durationSeconds),
+      };
     }
-
-    const overviewEncoded = route?.polyline?.encodedPolyline;
-    const overviewCoords = typeof overviewEncoded === 'string' ? decodePolyline(overviewEncoded) : [];
-    const finalCoords = stitchedCoords.length >= 2 ? stitchedCoords : overviewCoords;
-    if (finalCoords.length < 2) continue;
-
-    const distanceMeters = Number(route.distanceMeters) || 0;
-    const durationSeconds = parseDurationSeconds(route.duration);
-    const distanceKm = distanceMeters / 1000;
-    const durationMinutes = Math.max(1, Math.round(durationSeconds / 60));
-
-    return {
-      coordinates: finalCoords,
-      steps,
-      distanceMeters,
-      distanceKm,
-      durationSeconds,
-      durationMinutes,
-      distanceText: formatDistance(distanceMeters),
-      durationText: formatDuration(durationSeconds),
-      arrivalTimeText: formatArrivalTime(durationSeconds),
-    };
   }
 
-  throw new Error(lastError);
+  // Fallback to OSRM or direct interpolation fallback silently
+  try {
+    return await computeOsrmRoadRoute(origin, destination);
+  } catch {
+    return computeFallbackRoute(origin, destination);
+  }
 }
 
-/**
- * Fetches real mapped speed bumps / traffic calming features from OpenStreetMap Overpass API
- * strictly along the provided road polyline (never fabricates fake bumps).
- */
-export async function fetchSpeedBumpsAlongRoute(routeCoords: Coord[]): Promise<SpeedBump[]> {
-  if (routeCoords.length < 2) return [];
-
+function getRouteBbox(routeCoords: Coord[], pad = 0.002): { bbox: string; tooLarge: boolean } {
   let minLat = Infinity;
   let maxLat = -Infinity;
   let minLng = Infinity;
@@ -653,55 +1031,378 @@ export async function fetchSpeedBumpsAlongRoute(routeCoords: Coord[]): Promise<S
     if (c.longitude > maxLng) maxLng = c.longitude;
   }
 
-  // Skip Overpass query for massive cross-country routes to avoid timeouts
-  if (maxLat - minLat > 0.6 || maxLng - minLng > 0.6) {
-    return [];
+  return {
+    bbox: `${(minLat - pad).toFixed(6)},${(minLng - pad).toFixed(6)},${(maxLat + pad).toFixed(6)},${(maxLng + pad).toFixed(6)}`,
+    tooLarge: maxLat - minLat > 0.6 || maxLng - minLng > 0.6,
+  };
+}
+
+function samplePolyline(routeCoords: Coord[], maxPoints = 600): Coord[] {
+  const sampleStep = routeCoords.length > maxPoints ? Math.ceil(routeCoords.length / maxPoints) : 1;
+  return sampleStep > 1
+    ? routeCoords.filter((_, i) => i % sampleStep === 0 || i === routeCoords.length - 1)
+    : routeCoords;
+}
+
+async function fetchOverpassJson(query: string, timeoutMs = 8000): Promise<any | null> {
+  const endpoints =
+    Platform.OS === 'web'
+      ? [
+          'https://overpass-api.de/api/interpreter',
+          'https://overpass.kumi.systems/api/interpreter',
+        ]
+      : [
+          'https://overpass-api.de/api/interpreter',
+          'https://overpass.kumi.systems/api/interpreter',
+          'http://overpass-api.de/api/interpreter',
+        ];
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+  };
+  if (Platform.OS !== 'web') {
+    headers['User-Agent'] = 'SwiftKE-Mobile/1.0';
   }
 
-  const pad = 0.002;
-  const bbox = `${(minLat - pad).toFixed(6)},${(minLng - pad).toFixed(6)},${(maxLat + pad).toFixed(6)},${(maxLng + pad).toFixed(6)}`;
+  for (const url of endpoints) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: `data=${encodeURIComponent(query)}`,
+        signal: controller.signal,
+      });
+      if (!res.ok) continue;
+      const text = await res.text();
+      if (!text.trim().startsWith('{')) continue;
+      return JSON.parse(text);
+    } catch {
+      continue;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  return null;
+}
+
+function parseMaxSpeedKmh(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  const match = trimmed.match(/^(\d{1,3})\s*(km\/h|kmh|kph|mph)?$/);
+  if (!match) return null;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num <= 0 || num > 200) return null;
+  return match[2] === 'mph' ? Math.round(num * 1.60934) : Math.round(num);
+}
+
+/**
+ * Fetches real mapped speed bumps / traffic calming features from OpenStreetMap Overpass API
+ * strictly along the provided road polyline (never fabricates fake bumps).
+ */
+export async function fetchSpeedBumpsAlongRoute(routeCoords: Coord[]): Promise<SpeedBump[]> {
+  if (routeCoords.length < 2) return [];
+  const { bbox, tooLarge } = getRouteBbox(routeCoords, 0.002);
+  if (tooLarge) return [];
+
   const query = `[out:json][timeout:8];node["traffic_calming"~"^(bump|hump|table|cushion|rumble_strip|dip)$"](${bbox});out body;`;
+  const data = await fetchOverpassJson(query, 8000);
+  const elements = Array.isArray(data?.elements) ? data.elements : [];
+  if (elements.length === 0) return [];
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
+  const sampled = samplePolyline(routeCoords, 600);
+  const bumps: SpeedBump[] = [];
+  for (const el of elements) {
+    if (typeof el?.lat !== 'number' || typeof el?.lon !== 'number') continue;
+    const dist = distanceToPolylineMeters({ latitude: el.lat, longitude: el.lon }, sampled);
+    if (dist <= 35) {
+      bumps.push({
+        id: String(el.id),
+        latitude: el.lat,
+        longitude: el.lon,
+        kind: String(el.tags?.traffic_calming || 'bump'),
+      });
+    }
+  }
+  return bumps;
+}
 
-  try {
-    const res = await fetch('https://overpass-api.de/api/interpreter', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-      body: `data=${encodeURIComponent(query)}`,
-      signal: controller.signal,
-    });
-    if (!res.ok) return [];
+/**
+ * Fetches real mapped road signs (stop, yield, traffic signals, crossings, toll booths)
+ * from OpenStreetMap strictly along the route polyline.
+ */
+export async function fetchRoadSignsAlongRoute(routeCoords: Coord[]): Promise<RoadSign[]> {
+  if (routeCoords.length < 2) return [];
+  const { bbox, tooLarge } = getRouteBbox(routeCoords, 0.002);
+  if (tooLarge) return [];
 
-    const data = await res.json();
-    const elements = Array.isArray(data?.elements) ? data.elements : [];
+  const query =
+    `[out:json][timeout:8];(` +
+    `node["highway"~"^(stop|give_way|traffic_signals|crossing)$"](${bbox});` +
+    `node["barrier"="toll_booth"](${bbox});` +
+    `);out body;`;
 
-    // Sample polyline slightly if extremely dense so corridor filtering stays instantaneous
-    const sampleStep = routeCoords.length > 600 ? Math.ceil(routeCoords.length / 600) : 1;
-    const sampled =
-      sampleStep > 1 ? routeCoords.filter((_, i) => i % sampleStep === 0 || i === routeCoords.length - 1) : routeCoords;
+  const data = await fetchOverpassJson(query, 8000);
+  const elements = Array.isArray(data?.elements) ? data.elements : [];
+  if (elements.length === 0) return [];
 
-    const bumps: SpeedBump[] = [];
-    for (const el of elements) {
-      if (typeof el?.lat !== 'number' || typeof el?.lon !== 'number') continue;
-      const dist = distanceToPolylineMeters({ latitude: el.lat, longitude: el.lon }, sampled);
-      if (dist <= 35) {
-        bumps.push({
-          id: String(el.id),
-          latitude: el.lat,
-          longitude: el.lon,
-          kind: String(el.tags?.traffic_calming || 'bump'),
-        });
-      }
+  const sampled = samplePolyline(routeCoords, 600);
+  const signs: RoadSign[] = [];
+
+  for (const el of elements) {
+    if (typeof el?.lat !== 'number' || typeof el?.lon !== 'number') continue;
+    const dist = distanceToPolylineMeters({ latitude: el.lat, longitude: el.lon }, sampled);
+    if (dist > 30) continue;
+
+    const highway = String(el.tags?.highway || '');
+    const barrier = String(el.tags?.barrier || '');
+    let kind: RoadSignKind | null = null;
+    let title = '';
+    let warningText = '';
+    let icon = 'alert-octagon';
+    let color = '#dc2626';
+
+    if (highway === 'stop') {
+      kind = 'stop';
+      title = 'Stop Sign';
+      warningText = 'Stop sign ahead. Prepare to halt.';
+      icon = 'octagon';
+      color = '#dc2626';
+    } else if (highway === 'give_way') {
+      kind = 'give_way';
+      title = 'Yield / Give Way';
+      warningText = 'Give way sign ahead. Slow down.';
+      icon = 'triangle-outline';
+      color = '#ea580c';
+    } else if (highway === 'traffic_signals') {
+      kind = 'traffic_signals';
+      title = 'Traffic Lights';
+      warningText = 'Traffic lights ahead.';
+      icon = 'traffic-light';
+      color = '#111827';
+    } else if (highway === 'crossing') {
+      kind = 'crossing';
+      title = 'Pedestrian Crossing';
+      warningText = 'Pedestrian crossing ahead. Watch for pedestrians.';
+      icon = 'walk';
+      color = '#2563eb';
+    } else if (barrier === 'toll_booth') {
+      kind = 'toll_booth';
+      title = 'Toll Booth';
+      warningText = 'Toll booth ahead. Slow down.';
+      icon = 'cash-multiple';
+      color = '#7c3aed';
     }
 
-    return bumps;
-  } catch {
-    return [];
-  } finally {
-    clearTimeout(timeout);
+    if (kind) {
+      signs.push({
+        id: `sign-${el.id}`,
+        latitude: el.lat,
+        longitude: el.lon,
+        kind,
+        title,
+        warningText,
+        icon,
+        color,
+      });
+    }
   }
+
+  return signs.slice(0, 60);
+}
+
+/**
+ * Fetches real mapped road speed limits (`maxspeed`) from OpenStreetMap along the route.
+ */
+export async function fetchSpeedLimitsAlongRoute(routeCoords: Coord[]): Promise<SpeedLimitSegment[]> {
+  if (routeCoords.length < 2) return [];
+  const { bbox, tooLarge } = getRouteBbox(routeCoords, 0.0025);
+  if (tooLarge) return [];
+
+  const query =
+    `[out:json][timeout:10];(` +
+    `way["highway"]["maxspeed"](${bbox});` +
+    `way["highway"]["maxspeed:forward"](${bbox});` +
+    `way["highway"]["maxspeed:backward"](${bbox});` +
+    `way["highway"]["maxspeed:advisory"](${bbox});` +
+    `);out geom;`;
+  const data = await fetchOverpassJson(query, 10000);
+  const elements = Array.isArray(data?.elements) ? data.elements : [];
+  if (elements.length === 0) return [];
+
+  const segments: SpeedLimitSegment[] = [];
+  for (const el of elements) {
+    const rawSpeed =
+      el.tags?.maxspeed ??
+      el.tags?.['maxspeed:forward'] ??
+      el.tags?.['maxspeed:backward'] ??
+      el.tags?.['maxspeed:advisory'];
+    const limitKmh = parseMaxSpeedKmh(rawSpeed);
+    if (!limitKmh || !Array.isArray(el?.geometry) || el.geometry.length < 2) continue;
+    const coordinates: Coord[] = el.geometry
+      .filter((pt: any) => typeof pt?.lat === 'number' && typeof pt?.lon === 'number')
+      .map((pt: any) => ({ latitude: pt.lat, longitude: pt.lon }));
+    if (coordinates.length < 2) continue;
+
+    segments.push({
+      id: `spd-${el.id}`,
+      limitKmh,
+      roadName: typeof el.tags?.name === 'string' ? el.tags.name : undefined,
+      coordinates,
+    });
+  }
+
+  return segments;
+}
+
+/**
+ * Resolves the exact mapped speed limit at a given GPS point using OpenStreetMap `maxspeed`
+ * road segments first, then custom Supabase `speed_limit` hazard records.
+ * Returns null if no real speed limit is mapped at this location.
+ */
+export function getSpeedLimitAtPosition(
+  coord: Coord | null,
+  segments: SpeedLimitSegment[],
+  hazards: RoadHazard[] = []
+): { limitKmh: number; source: 'osm' | 'database'; roadName?: string } | null {
+  if (!coord) return null;
+
+  let bestSeg: { segment: SpeedLimitSegment; dist: number } | null = null;
+  for (const seg of segments) {
+    const d = distanceToPolylineMeters(coord, seg.coordinates);
+    if (d <= 80 && (!bestSeg || d < bestSeg.dist)) {
+      bestSeg = { segment: seg, dist: d };
+    }
+  }
+  if (bestSeg) {
+    return {
+      limitKmh: bestSeg.segment.limitKmh,
+      source: 'osm',
+      roadName: bestSeg.segment.roadName,
+    };
+  }
+
+  let bestHazard: { hazard: RoadHazard; dist: number } | null = null;
+  for (const h of hazards) {
+    if (typeof h.speedLimitKmh !== 'number' || h.type !== 'speed_limit') continue;
+    const d = haversineDistanceMeters(coord, { latitude: h.latitude, longitude: h.longitude });
+    if (d <= 250 && (!bestHazard || d < bestHazard.dist)) {
+      bestHazard = { hazard: h, dist: d };
+    }
+  }
+  if (bestHazard && typeof bestHazard.hazard.speedLimitKmh === 'number') {
+    return { limitKmh: bestHazard.hazard.speedLimitKmh, source: 'database' };
+  }
+
+  return null;
+}
+
+/**
+ * Fetches nearby POIs (restaurants, filling stations, hospitals, airports, schools, clubs,
+ * restrooms, rivers, lakes) from OpenStreetMap Overpass API around a coordinate.
+ */
+export async function fetchNearbyPoisAroundCoord(
+  center: Coord,
+  radiusMeters = 2000
+): Promise<NearbyPoi[]> {
+  const query =
+    `[out:json][timeout:8];(` +
+    `node["amenity"~"^(restaurant|fuel|hospital|school|nightclub|toilets)$"](around:${radiusMeters},${center.latitude},${center.longitude});` +
+    `node["aeroway"="aerodrome"](around:${Math.max(radiusMeters, 5000)},${center.latitude},${center.longitude});` +
+    `way["waterway"="river"]["name"](around:${radiusMeters},${center.latitude},${center.longitude});` +
+    `way["natural"="water"]["name"](around:${radiusMeters},${center.latitude},${center.longitude});` +
+    `);out center 40;`;
+
+  const data = await fetchOverpassJson(query, 8000);
+  const elements = Array.isArray(data?.elements) ? data.elements : [];
+  if (elements.length === 0) return [];
+
+  const pois: NearbyPoi[] = [];
+  for (const el of elements) {
+    const lat = typeof el?.lat === 'number' ? el.lat : el?.center?.lat;
+    const lng = typeof el?.lon === 'number' ? el.lon : el?.center?.lon;
+    if (typeof lat !== 'number' || typeof lng !== 'number') continue;
+
+    const tags = el.tags || {};
+    const name = String(tags.name || '').trim();
+    let category: NearbyPoiCategory | null = null;
+    let label = name;
+    let description = '';
+    let icon = 'map-marker';
+    let color = '#2563eb';
+
+    if (tags.amenity === 'restaurant') {
+      category = 'restaurant';
+      label = name || 'Restaurant';
+      description = 'Dining / Restaurant';
+      icon = 'silverware-fork-knife';
+      color = '#ea580c';
+    } else if (tags.amenity === 'fuel') {
+      category = 'fuel';
+      label = name || 'Filling Station';
+      description = 'Fuel / Petrol Station';
+      icon = 'gas-station';
+      color = '#16a34a';
+    } else if (tags.amenity === 'hospital') {
+      category = 'hospital';
+      label = name || 'Hospital';
+      description = 'Medical Facility';
+      icon = 'hospital-box';
+      color = '#dc2626';
+    } else if (tags.aeroway === 'aerodrome') {
+      category = 'airport';
+      label = name || 'Airport';
+      description = 'Airport / Airfield';
+      icon = 'airplane';
+      color = '#0284c7';
+    } else if (tags.amenity === 'school') {
+      category = 'school';
+      label = name || 'School';
+      description = 'School Zone • Slow Down';
+      icon = 'school';
+      color = '#d97706';
+    } else if (tags.amenity === 'nightclub') {
+      category = 'club';
+      label = name || 'Club';
+      description = 'Nightclub / Lounge';
+      icon = 'music';
+      color = '#7c3aed';
+    } else if (tags.amenity === 'toilets') {
+      category = 'restroom';
+      label = name || 'Restroom';
+      description = 'Public Restroom';
+      icon = 'human-male-female';
+      color = '#0f766e';
+    } else if (tags.waterway === 'river') {
+      category = 'river';
+      label = name || 'River';
+      description = 'River Crossing';
+      icon = 'waves';
+      color = '#0ea5e9';
+    } else if (tags.natural === 'water') {
+      category = 'lake';
+      label = name || 'Water Body';
+      description = 'Lake / Water Feature';
+      icon = 'water';
+      color = '#0369a1';
+    }
+
+    if (category) {
+      pois.push({
+        id: `poi-${el.type}-${el.id}`,
+        latitude: lat,
+        longitude: lng,
+        category,
+        name: label,
+        description,
+        icon,
+        color,
+      });
+    }
+  }
+
+  return pois;
 }
 
 /**

@@ -212,6 +212,13 @@ function RootNavigator() {
           }}
         />
         <Tabs.Screen
+          name="car-sales"
+          options={{
+            href: null,
+            headerShown: false,
+          }}
+        />
+        <Tabs.Screen
           name="live-tracking"
           options={{
             href: null,
